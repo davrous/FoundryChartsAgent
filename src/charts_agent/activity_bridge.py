@@ -354,6 +354,10 @@ def build_host(agent: Agent) -> ChartAgentHost:
     @host.agent_app.error
     async def on_error(context: TurnContext, error: Exception) -> None:
         logger.error("Activity chart request failed (%s)", type(error).__name__)
-        await ActivityDelivery(context).finish(ERROR_TEXT, [])
+        # A new stream would repeat the failure that brought us here; reply once, best-effort.
+        try:
+            await context.send_activity(Activity(type="message", text=ERROR_TEXT))
+        except Exception as send_error:
+            logger.error("Activity error reply failed (%s)", type(send_error).__name__)
 
     return host

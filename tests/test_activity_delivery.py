@@ -528,6 +528,54 @@ async def test_sdk_stream_cancellation_is_not_reported_as_success(fail_during):
     assert not delivery.stream_context.final_sent
 
 
+@pytest.mark.parametrize("fail_during", ["informative", "streaming"])
+async def test_stream_transport_error_falls_back_to_one_plain_final(fail_during):
+    context, _, sent, *_ = await turn(channel="msteams")
+    delivery = ActivityDelivery(context)
+    send = context.adapter.send_activities.side_effect
+    attempted = []
+
+    async def failing_send(context, activities):
+        for activity in activities:
+            info = next((e for e in activity.entities or [] if e.type == "streaminfo"), None)
+            attempted.append(info.stream_type if info else "plain")
+            if info and info.stream_type == fail_during:
+                raise ConnectionError("500 Internal Server Error")
+        return await send(context, activities)
+
+    context.adapter.send_activities.side_effect = failing_send
+    card = Attachment(content_type="application/vnd.microsoft.card.adaptive", content={})
+    await delivery.status("Working")
+    await delivery.status("Still working")
+    await delivery.finish("Result", [card])
+    stages = ["informative", "informative", "streaming"]
+    assert attempted == stages[:stages.index(fail_during) + 1] + ["plain"]
+    assert sent[-1].text == "Result" and sent[-1].attachments == [card]
+
+
+async def test_copilot_stream_500_still_delivers_chart_and_one_error_free_turn():
+    async def run(messages):
+        add_chart()
+        return SimpleNamespace(text="Summary")
+
+    context, state, sent, *_ = await turn(channel="msteams:COPILOT")
+    send = context.adapter.send_activities.side_effect
+
+    async def failing_send(context, activities):
+        if any(e.type == "streaminfo" for a in activities for e in a.entities or []):
+            raise ConnectionError("500 Internal Server Error")
+        return await send(context, activities)
+
+    context.adapter.send_activities.side_effect = failing_send
+    turns = runner(run, handoff=0.5)
+    try:
+        await turns.handle(context, state)
+        assert [a.text for a in sent] == ["Summary"]
+        assert len(sent[0].attachments) == 1
+    finally:
+        await turns.close()
+
+
 async def test_failed_handoff_notice_does_not_lose_proactive_result(caplog):
     context, _, _, _, client = await turn()
     context.adapter.send_activities.side_effect = ConnectionError("Inbound channel gone")

@@ -27,3 +27,24 @@ environments:
           - This is an azd local evaluation suite; no remote evaluation run or evaluation-suite registration is claimed.
           - Evaluator generation succeeded; review its rubric before execution.
           - Hosted definitions have no inline prompt; explicit generation instructions were supplied.
+      - id: charts-agent-v12-smoke
+        generationSource: synthetic
+        tags:
+          tier: smoke
+          purpose: baseline
+          stage: generated
+        dataset: charts-agent-v12-smoke
+        datasetVersion: "1.0"
+        datasetFile: .foundry/generated-v12/charts-agent-v12-smoke.jsonl
+        datasetUri: azureai://accounts/davrousfoundry/projects/proj-dav/data/charts-agent-v12-smoke/versions/1.0
+        datasetGenerationJobId: datagen-bf1b0a5353264448b9674bcca393a5d5
+        evaluatorGenerationJobId: evaluatorgen-charts-agent-v12-evaluator-v1-e071cd8b
+        evaluators:
+          - name: charts-agent-v12-evaluator
+            version: "1"
+            threshold: 0.5
+            definitionFile: .foundry/generated-v12/charts-agent-v12-evaluator.json
+        notes:
+          - Generation succeeded for agent version 12 using agent instructions; 15 synthetic turn cases are cached locally.
+          - Evaluator generation returned an input_quality warning; review its rubric before execution.
+          - The local azd evaluation config was generated; no evaluation run or remote evaluation-suite registration is claimed.

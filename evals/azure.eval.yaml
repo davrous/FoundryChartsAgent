@@ -1,0 +1,15 @@
+datasets:
+  - name: charts-agent-v12-smoke
+    file: ./../src/charts_agent/.foundry/generated-v12/charts-agent-v12-smoke.jsonl
+    tags:
+      evaluation_level: turn
+evaluators:
+  - name: charts-agent-v12-evaluator
+    source: ./../src/charts_agent/.foundry/generated-v12/charts-agent-v12-evaluator.json
+    displayName: charts-agent-v12-evaluator
+    categories:
+      - quality
+      - agents
+    supportedEvaluationLevels:
+      - turn
+      - conversation

@@ -1,0 +1,48 @@
+{
+  "dimensions": [
+    {
+      "always_applicable": false,
+      "description": "The agent retrieves and uses the correct sales slice from the database, including the requested metric, filters, time range, grouping, and aggregation.",
+      "id": "data_slice_correctness",
+      "weight": 10
+    },
+    {
+      "always_applicable": false,
+      "description": "The selected visualization form fits the analytical task, such as comparison, trend, or composition.",
+      "id": "chart_choice_matches_task",
+      "weight": 5
+    },
+    {
+      "always_applicable": false,
+      "description": "The final output conforms to the requested channel's delivery constraints, including required output format and compactness for that channel.",
+      "id": "channel_format_compliance",
+      "weight": 5
+    },
+    {
+      "always_applicable": false,
+      "description": "The agent handles empty, zero-valued, missing, or tied data without inventing values, categories, or trends.",
+      "id": "truthful_edge_case_handling",
+      "weight": 4
+    },
+    {
+      "always_applicable": false,
+      "description": "Titles, labels, and legends accurately identify the chart's data slice and make the visualization understandable.",
+      "id": "chart_readability",
+      "weight": 3
+    },
+    {
+      "always_applicable": false,
+      "description": "The agent completes the requested chart-generation task rather than stopping after partial analysis.",
+      "id": "task_completion",
+      "weight": 2
+    },
+    {
+      "always_applicable": true,
+      "description": "Other important quality factors not covered by listed criteria.",
+      "id": "general_quality",
+      "weight": 5
+    }
+  ],
+  "pass_threshold": 0.5,
+  "type": "rubric"
+}

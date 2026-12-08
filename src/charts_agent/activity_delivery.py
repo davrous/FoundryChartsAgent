@@ -115,6 +115,7 @@ class ActivityDelivery:
         self.lock = asyncio.Lock()
         self.detached = False
         self.finished = False
+        self.stream_abandoned = False
         self.last_status = "Understanding your chart request..."
         self.last_sent = monotonic()
         if self.stream is not None:
@@ -124,14 +125,26 @@ class ActivityDelivery:
             context.activity.channel_id, context.activity.delivery_mode, self.stream is not None, self.push is not None,
         )
 
+    def _abandon_stream(self, error: Exception) -> None:
+        # Teams 403 (user stop) is consumed by the SDK; anything raised here is a
+        # transport failure, so stop streaming and reply with one plain message.
+        logger.warning("Activity streaming failed (%s); falling back to a single message", type(error).__name__)
+        self.stream = None
+        self.stream_abandoned = True
+
     async def status(self, text: str) -> None:
         async with self.lock:
             self.last_status = text
             if self.finished or self.detached:
                 return
             if self.stream is not None:
-                self.stream.queue_informative_update(text)
-                await self.stream.wait_for_queue()
+                try:
+                    self.stream.queue_informative_update(text)
+                    await self.stream.wait_for_queue()
+                except Exception as error:
+                    self._abandon_stream(error)
+            elif self.stream_abandoned:
+                return
             elif self.context.activity.delivery_mode != DeliveryModes.expect_replies:
                 await self.context.send_activity(Activity(type="message", text=text, input_hint="ignoringInput"))
             self.last_sent = monotonic()
@@ -154,14 +167,18 @@ class ActivityDelivery:
             self.stream.queue_text_chunk(text)
             # end_stream() coalesces an undrained text chunk into "final".
             # Deliver the "streaming" content phase before finalizing with cards.
-            await self.stream.wait_for_queue()
-            self.stream_context.raise_for_send_error()
-            await self.stream.end_stream()
-            # The SDK treats a Teams 403 as stream cancellation rather than raising.
-            if not self.stream_context.final_sent:
-                raise RuntimeError("The channel cancelled the stream before final delivery")
-        else:
-            await self.context.send_activity(Activity(type="message", text=text, attachments=attachments))
+            try:
+                await self.stream.wait_for_queue()
+            except Exception as error:
+                self._abandon_stream(error)
+            else:
+                self.stream_context.raise_for_send_error()
+                await self.stream.end_stream()
+                # The SDK treats a Teams 403 as stream cancellation rather than raising.
+                if not self.stream_context.final_sent:
+                    raise RuntimeError("The channel cancelled the stream before final delivery")
+                return
+        await self.context.send_activity(Activity(type="message", text=text, attachments=attachments))
 
     async def finish(
         self, text: str, attachments: list[Attachment], widgets: list[str] | None = None,
