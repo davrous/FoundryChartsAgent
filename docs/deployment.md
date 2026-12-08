@@ -7,6 +7,11 @@ granting roles requires the resource owner's approval.
 
 The web/MCP gateway is a separate service. This procedure does not deploy it,
 implement browser sign-in, install a Teams app, or create a Teams tab.
+The default Teams HTML Widget experience additionally requires publishing its
+two public static assets and configuring `TEAMS_WIDGET_ASSET_BASE_URL`.
+Follow the [HTML Widget guide](teams-html-widget.md), or explicitly set
+`TEAMS_CHART_EXPERIENCE=adaptive_card` to retain the previous Teams rendering.
+Both settings are forwarded in `azure.yaml`; neither deploys the static assets.
 
 ## 1. Prerequisites and target approval
 
@@ -90,6 +95,18 @@ azd env set --environment "$PROD_ENV" \
 `--environment "$PROD_ENV"` explicitly on subsequent environment-scoped commands
 instead of trusting the current default. When resuming in a new shell, restore
 the shell variables from the approved target; do not rerun `env new`.
+
+For an additional regional deployment, use a different azd environment and
+Foundry account/project rather than overwriting the existing environment.
+Verify both model SKU/quota and hosted-agent availability in that region:
+support for creating a Foundry project alone does not establish either.
+Restore the previous default with `azd env select` after creating the new
+environment, and verify that each environment still resolves its own project.
+The installed agent extension can resolve the default environment in
+`azd ai project show` even when `--environment` names another one. Before an
+extension operation, verify both the returned endpoint and `azdEnv`; if needed,
+temporarily select the intended environment and restore the previous default
+after the operation, including on failure. Continue passing `--environment`.
 
 Review the selected environment privately with `azd env get-values --environment
 "$PROD_ENV"`; do not paste full environment dumps into logs, issues or commits.
@@ -189,6 +206,13 @@ Do not substitute the project managed identity, Foundry account identity,
 blueprint principal, application/client ID, or the deploying user's identity.
 Recheck the runtime principal on every redeployment rather than assuming it is
 unchanged. Do not create a separate prompt agent with this hosted agent's name.
+
+Deleting and recreating the agent can change this principal even when its name
+is unchanged. Storage role assignments do not transfer from the old identity.
+If schema discovery and data queries succeed but `create_chart` fails with
+`AuthorizationPermissionMismatch`, check the new runtime's two Blob roles
+before changing the chart request or reverting file-input support. Redeployment
+alone does not restore missing storage permissions.
 
 ## 5. Assign and verify least-privilege Blob roles
 

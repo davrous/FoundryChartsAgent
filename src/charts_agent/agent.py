@@ -171,7 +171,8 @@ def create_agent(service: ChartService, endpoint: str, model: str) -> Agent:
         tools=[get_data_schema, create_chart, get_file_schema, analyze_file, create_file_chart],
         middleware=[ChartOutputMiddleware(service)],
         default_options={
-            "store": False, "allow_multiple_tool_calls": False, "reasoning": {"summary": "auto"},
+            "store": False, "allow_multiple_tool_calls": False,
+            "reasoning": {"effort": "medium", "summary": "auto"},
         },
         instructions=(
             "You analyze a FICTIONAL sales database for 2025 OR an attached CSV/XLSX table. "

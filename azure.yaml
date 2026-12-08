@@ -13,6 +13,10 @@ services:
         uses:
             - ai-project
         environmentVariables:
+            - name: TEAMS_CHART_EXPERIENCE
+              value: ${TEAMS_CHART_EXPERIENCE}
+            - name: TEAMS_WIDGET_ASSET_BASE_URL
+              value: ${TEAMS_WIDGET_ASSET_BASE_URL}
             - name: FOUNDRY_PROJECT_ENDPOINT
               value: ${FOUNDRY_PROJECT_ENDPOINT}
             - name: AZURE_AI_MODEL_DEPLOYMENT_NAME

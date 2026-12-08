@@ -5,21 +5,23 @@ import os
 from collections import OrderedDict
 from contextlib import suppress
 from dataclasses import dataclass, field
+from uuid import uuid4
 
 from agent_framework import Agent, Content, Message
 from agent_framework_foundry_hosting import ResponsesHostServer
 from azure.ai.agentserver.activity import ActivityAgentServerHost
-from microsoft_agents.activity import Attachment
+from microsoft_agents.activity import Activity, Attachment
 from microsoft_agents.hosting.core import TurnContext, TurnState
 from microsoft_agents.hosting.core.storage import MemoryStorage
 from pydantic import ValidationError
 
 from activity_delivery import ActivityDelivery
 from agent import CALLER, Caller
-from contracts import ChartRequest
+from contracts import ChartBundle, ChartRequest, FileChartRequest
 from file_inputs import FILE_NOTICE, activity_file
 from progress import PROGRESS
 from tabular import FileInputError, Table
+import teams_widget as widgets
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +61,7 @@ class Conversation:
     generation: int = 0
     tasks: set[asyncio.Task[None]] = field(default_factory=set)
     table: Table | None = None
+    widgets: OrderedDict[str, ChartBundle] = field(default_factory=OrderedDict)
 
 
 class ActivityTurns:
@@ -69,21 +72,25 @@ class ActivityTurns:
         self.tasks: set[asyncio.Task[None]] = set()
         self.closed = False
 
-    def _conversation(self, context: TurnContext) -> Conversation:
+    @staticmethod
+    def _key(context: TurnContext) -> tuple[str, ...]:
         activity = context.activity
         if activity.conversation is None or not activity.conversation.id:
             raise ValueError("Activity requires a conversation id")
-        key = (
+        return (
             activity.service_url or "",
             activity.channel_id.channel if activity.channel_id else "",
-            activity.conversation.tenant_id or "",
+            widgets.tenant_id(context),
             activity.conversation.id,
             (activity.recipient.id or "") if activity.recipient else "",
             (activity.from_property.id or "") if activity.from_property else "",
         )
+
+    def _conversation(self, context: TurnContext) -> Conversation:
+        key = self._key(context)
         if key not in self.conversations:
             if len(self.conversations) >= 128:
-                idle = next((k for k, v in self.conversations.items() if not v.tasks), None)
+                idle = next((k for k, v in self.conversations.items() if not v.tasks and not v.lock.locked()), None)
                 if idle is None:
                     raise RuntimeError("Activity conversation capacity exceeded")
                 del self.conversations[idle]
@@ -99,6 +106,7 @@ class ActivityTurns:
             slot.generation += 1
             slot.history = []
             slot.table = None
+            slot.widgets.clear()
             for task in list(slot.tasks):
                 task.cancel()
             await asyncio.gather(*list(slot.tasks), return_exceptions=True)
@@ -181,11 +189,26 @@ class ActivityTurns:
                     if generation != slot.generation:
                         return
                     text = response.text or "Chart ready."
-                    attachments = [Attachment(
+                    widget_messages = []
+                    if caller.bundles:
+                        logger.info(
+                            "Activity chart experience: %s (sub-channel=%s)",
+                            "html_widget" if widgets.enabled(context) else "adaptive_card",
+                            widgets.sub_channel(context) or "none",
+                        )
+                    if caller.bundles and widgets.enabled(context):
+                        widgets.require_teams(context)
+                        for bundle in caller.bundles:
+                            widget_id = uuid4().hex
+                            widget_messages.append(widgets.markdown(widget_id))
+                            slot.widgets[widget_id] = bundle
+                        while len(slot.widgets) > widgets.MAX_WIDGETS:
+                            slot.widgets.popitem(last=False)
+                    attachments = [] if widget_messages else [Attachment(
                         content_type="application/vnd.microsoft.card.adaptive",
                         content=bundle.adaptive_card,
                     ) for bundle in caller.bundles]
-                    await delivery.finish(text, attachments)
+                    await delivery.finish(text, attachments, widget_messages)
                     history.extend([
                         {"role": "user", "text": prompt},
                         {"role": "assistant", "text": text + "\n" + "\n".join(
@@ -197,8 +220,15 @@ class ActivityTurns:
                         state.conversation.set_value("chart_history", slot.history)
                     # Detached work finishes after AgentApplication's automatic state save.
                     await state.save(context, force=True)
+        except widgets.WidgetError as error:
+            logger.warning("Teams chart widget configuration rejected")
+            if not delivery.finished:
+                await delivery.finish(str(error), [])
         except FileInputError as error:
-            logger.warning("Activity file input rejected")
+            logger.warning(
+                "Activity file input rejected: %s; attachment types=%s", error,
+                [item.content_type for item in context.activity.attachments or []],
+            )
             if not delivery.finished:
                 await delivery.finish(str(error), [])
         except TimeoutError:
@@ -221,6 +251,74 @@ class ActivityTurns:
                 await keepalive
             PROGRESS.reset(progress_token)
             CALLER.reset(token)
+
+    async def handle_widget(self, context: TurnContext, state: TurnState) -> None:
+        try:
+            widgets.require_teams(context)
+            if not widgets.enabled(context):
+                raise widgets.WidgetError("HTML Widgets are disabled. Request a new Adaptive Card chart.")
+            if self.closed:
+                raise widgets.WidgetError("The agent is shutting down. Please retry.")
+            value = context.activity.value
+            if not isinstance(value, dict) or value.get("name") not in {"load_chart", "drill_chart"}:
+                raise widgets.WidgetError("This widget only supports loading and drilling into charts.")
+            arguments = value.get("arguments")
+            if not isinstance(arguments, dict) or not isinstance(arguments.get("id"), str):
+                raise widgets.WidgetError("The chart widget identifier is invalid.")
+            widget_id = arguments["id"]
+            # Widget invokes do not reliably carry the originating user's identity,
+            # and Teams may relay them through a different regional service URL.
+            binding = self._key(context)[1:-1]
+            entry = next((
+                (key, item) for key, item in self.conversations.items()
+                if key[1:-1] == binding and widget_id in item.widgets
+            ), None)
+            if entry is None:
+                raise widgets.WidgetError("This chart expired or was cleared. Request a new chart.")
+            key, slot = entry
+            self.conversations.move_to_end(key)
+            generation = slot.generation
+            if slot.lock.locked():
+                raise widgets.WidgetError("This conversation is busy. Please retry after the current chart.")
+            async with asyncio.timeout(min(25, self.options.turn_timeout)):
+                async with slot.lock:
+                    bundle = slot.widgets.get(widget_id)
+                    if bundle is None or generation != slot.generation:
+                        raise widgets.WidgetError("This chart expired or was cleared. Request a new chart.")
+                    if value["name"] == "drill_chart":
+                        if isinstance(bundle.request, FileChartRequest) or slot.table is not None:
+                            raise widgets.WidgetError("Use a follow-up question to explore uploaded columns.")
+                        request = ChartRequest.model_validate(arguments.get("request"))
+                        caller = Caller(output="activity", request=request)
+                        token = CALLER.set(caller)
+                        try:
+                            await self.agent.run([Message("user", [Content.from_text("Render this drill-down.")])])
+                        finally:
+                            CALLER.reset(token)
+                        if len(caller.bundles) != 1:
+                            raise widgets.WidgetError("The agent did not return the requested chart.")
+                        if generation != slot.generation or self.closed:
+                            raise widgets.WidgetError("This chart was cleared while loading. Request a new chart.")
+                        bundle = caller.bundles[0]
+                        slot.widgets[widget_id] = bundle
+                        slot.history = [
+                            *(slot.history or []),
+                            {"role": "user", "text": f"Render this drill-down: {request.model_dump_json()}"},
+                            {"role": "assistant", "text": bundle.summary + "\n" + request.model_dump_json()},
+                        ][-12:]
+                        state.conversation.set_value("chart_history", slot.history)
+                        await state.save(context, force=True)
+                    if generation != slot.generation or self.closed:
+                        raise widgets.WidgetError("This chart was cleared while loading. Request a new chart.")
+                    body = widgets.tool_response(widgets.result(widget_id, bundle))
+        except (widgets.WidgetError, ValidationError) as error:
+            logger.warning("Teams chart widget request rejected (%s)", type(error).__name__)
+            text = str(error) if isinstance(error, widgets.WidgetError) else "The drill-down request is invalid."
+            body = widgets.tool_response(error=text)
+        except Exception as error:
+            logger.error("Teams chart widget request failed (%s)", type(error).__name__)
+            body = widgets.tool_response(error="The chart could not be loaded. Please retry or request a new chart.")
+        await context.send_activity(Activity(type="invokeResponse", value={"status": 200, "body": body}))
 
     def _completed(self, task: asyncio.Task[None], slot: Conversation) -> None:
         self.tasks.discard(task)
@@ -246,6 +344,10 @@ def build_host(agent: Agent) -> ChartAgentHost:
     host = ChartAgentHost(agent=agent, storage=MemoryStorage())
     host.activity_turns = ActivityTurns(agent, ActivityOptions.from_env())
     host.agent_app.activity("message")(host.activity_turns.handle)
+    host.agent_app.add_route(
+        lambda context: context.activity.type == "invoke" and context.activity.name == widgets.INVOKE_NAME,
+        host.activity_turns.handle_widget, is_invoke=True,
+    )
 
     @host.agent_app.error
     async def on_error(context: TurnContext, error: Exception) -> None:

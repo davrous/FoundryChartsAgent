@@ -163,18 +163,28 @@ class ActivityDelivery:
         else:
             await self.context.send_activity(Activity(type="message", text=text, attachments=attachments))
 
-    async def finish(self, text: str, attachments: list[Attachment]) -> None:
+    async def finish(
+        self, text: str, attachments: list[Attachment], widgets: list[str] | None = None,
+    ) -> None:
         async with self.lock:
             if self.finished:
                 raise RuntimeError("The Activity response has already been finalized")
             # A failed send may already have reached the channel; never retry the final blindly.
             self.finished = True
+            sender = self.push if self.detached else None
             if self.detached:
-                if self.push is None:
+                if sender is None:
                     raise RuntimeError("Detached Activity response has no proactive sender")
-                await self.push.send(Activity(type="message", text=text, attachments=attachments))
+                await sender.send(Activity(type="message", text=text, attachments=attachments))
             else:
                 await self._live_final(text, attachments)
+            # Widget envelopes must be complete messages, never streamed text fragments.
+            for widget in widgets or []:
+                activity = Activity(type="message", text=widget, text_format="extendedmarkdown")
+                if sender is not None:
+                    await sender.send(activity)
+                else:
+                    await self.context.send_activity(activity)
 
     async def detach(self) -> bool:
         async with self.lock:

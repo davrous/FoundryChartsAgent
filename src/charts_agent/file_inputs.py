@@ -93,7 +93,12 @@ async def responses_file(payload: dict) -> Table | None:
     return table
 
 
-async def activity_file(attachments: list) -> Table | None:
+async def activity_file(attachments: list | None) -> Table | None:
+    # Teams adds unnamed renderings of the typed message (for example text/html); they are not uploads.
+    attachments = [
+        item for item in attachments or []
+        if item.name or (item.content_type or "").startswith("image/")
+    ]
     if not attachments:
         return None
     if len(attachments) != 1:

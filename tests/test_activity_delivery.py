@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -15,8 +16,9 @@ from microsoft_agents.hosting.core.storage import MemoryStorage
 from activity_bridge import ActivityOptions, ActivityTurns, ERROR_TEXT, TIMEOUT_TEXT
 from activity_delivery import ActivityDelivery, HANDOVER_TEXT, ProactiveSender, supports_streaming
 from agent import CALLER
-from contracts import ChartBundle, ChartRequest
+from contracts import ChartBundle, ChartRequest, FileChartRequest
 from progress import PROGRESS, report_progress
+import teams_widget as widgets
 
 
 async def turn(conversation="conversation", *, channel="emulator", mode="normal", text="Chart please",
@@ -70,6 +72,256 @@ def runner(run, *, handoff=0.02, timeout=1):
 
 async def drain(turns):
     await asyncio.wait_for(asyncio.gather(*list(turns.tasks)), timeout=2)
+
+
+def widget_id(sent):
+    envelope = next(a.text for a in sent if a.text and a.text.startswith("```html-widget\n"))
+    return json.loads(envelope.split("\n")[1])["correlationId"]
+
+
+async def widget_invoke(turns, context, state, sent, widget, name="load_chart", **arguments):
+    context.activity.type = "invoke"
+    context.activity.name = widgets.INVOKE_NAME
+    context.activity.value = {"name": name, "arguments": {"id": widget, **arguments}}
+    await turns.handle_widget(context, state)
+    return sent[-1].value["body"]["callToolResult"]
+
+
+@pytest.mark.parametrize("experience,channel,uses_widget", [
+    (None, "msteams", True), ("", "msteams", True),
+    ("html_widget", "msteams", True), ("adaptive_card", "msteams", False),
+    ("html_widget", "emulator", False), ("html_widget", "msteams:COPILOT", False),
+])
+async def test_widget_default_flag_and_other_channels(monkeypatch, experience, channel, uses_widget):
+    monkeypatch.delenv("TEAMS_CHART_EXPERIENCE", raising=False)
+    if experience is not None:
+        monkeypatch.setenv("TEAMS_CHART_EXPERIENCE", experience)
+    monkeypatch.setenv("TEAMS_WIDGET_ASSET_BASE_URL", "https://assets.example.invalid/teams-widget/v1")
+
+    async def run(messages):
+        add_chart()
+        add_chart()
+        return SimpleNamespace(text="Two charts")
+
+    context, state, sent, *_ = await turn(channel=channel, role=RoleTypes.agentic_identity)
+    turns = runner(run)
+    try:
+        await turns.handle(context, state)
+        if uses_widget:
+            messages = [a for a in sent if a.text and a.text.startswith("```html-widget\n")]
+            assert len(messages) == 2
+            assert not any(a.attachments for a in sent)
+            assert all(a.type == "message" and not a.entities for a in messages)
+            envelope = json.loads(messages[0].text.split("\n")[1])
+            assert envelope["type"] == "widget/mcp-ui"
+            assert envelope["securityPolicy"]["connectDomains"] == []
+            assert "https://assets.example.invalid/teams-widget/v1/widget.js" in envelope["html"]
+            assert "chart.png" not in messages[0].text
+            assert len(turns._conversation(context).widgets) == 2
+        else:
+            assert len(sent[-1].attachments) == 2
+            assert not any(a.text and "html-widget" in a.text for a in sent)
+    finally:
+        await turns.close()
+
+
+@pytest.mark.parametrize("product_context,uses_widget", [("COPILOT", False), ("TEAMS", True)])
+async def test_widget_disabled_for_copilot_product_context(monkeypatch, product_context, uses_widget):
+    monkeypatch.delenv("TEAMS_CHART_EXPERIENCE", raising=False)
+    context, *_ = await turn(channel="msteams")
+    context.activity.channel_data = {"productContext": product_context}
+    assert widgets.enabled(context) is uses_widget
+
+
+@pytest.mark.parametrize("assets", ["", "http://assets.example.invalid", "https://localhost/assets"])
+async def test_widget_missing_or_invalid_assets_is_explicit(monkeypatch, assets):
+    monkeypatch.setenv("TEAMS_WIDGET_ASSET_BASE_URL", assets)
+    monkeypatch.setenv("TEAMS_CHART_EXPERIENCE", "html_widget")
+
+    async def run(messages):
+        add_chart()
+        return SimpleNamespace(text="Summary")
+
+    context, state, sent, *_ = await turn(channel="msteams", role=RoleTypes.agentic_identity)
+    turns = runner(run)
+    try:
+        await turns.handle(context, state)
+        assert "TEAMS_WIDGET_ASSET_BASE_URL" in sent[-1].text
+        assert not turns._conversation(context).widgets
+    finally:
+        await turns.close()
+
+
+async def test_widgets_load_and_drill_without_a_model_and_keep_followup_history(monkeypatch):
+    from agent import ChartOutputMiddleware
+    from chart_service import ChartService
+    from test_protocols import bundle
+
+    monkeypatch.setenv("TEAMS_WIDGET_ASSET_BASE_URL", "https://assets.example.invalid/v1")
+    monkeypatch.setenv("TEAMS_CHART_EXPERIENCE", "html_widget")
+    service = Mock(spec=ChartService)
+    service.create = AsyncMock(side_effect=lambda request: bundle(request))
+    middleware = ChartOutputMiddleware(service)
+
+    async def run(messages):
+        context = SimpleNamespace(stream=False, result=None)
+        await middleware.process(context, AsyncMock(side_effect=AssertionError("No model call")))
+        return SimpleNamespace(text=context.result.text)
+
+    context, state, sent, *_ = await turn(channel="msteams", role=RoleTypes.agentic_identity)
+    context.activity.value = {"action": "drill", "request": ChartRequest().model_dump()}
+    turns = runner(run)
+    try:
+        await turns.handle(context, state)
+        widget = widget_id(sent)
+        loaded = await widget_invoke(turns, context, state, sent, widget)
+        assert not loaded["isError"]
+        assert loaded["structuredContent"]["id"] == widget
+        assert "images" not in loaded["structuredContent"]["chart"]
+        request = ChartRequest(title="Europe countries", query={"group_by": "country", "filters": {"region": ["Europe"]}})
+        drilled = await widget_invoke(turns, context, state, sent, widget, "drill_chart", request=request.model_dump())
+        assert not drilled["isError"]
+        assert drilled["structuredContent"]["chart"]["request"] == request.model_dump()
+        assert service.create.await_count == 2
+        assert "Europe countries" in state.conversation.get_value("chart_history")[-1]["text"]
+        loaded_again = await widget_invoke(turns, context, state, sent, widget)
+        assert loaded_again["structuredContent"] == drilled["structuredContent"]
+    finally:
+        await turns.close()
+
+
+@pytest.mark.parametrize("change", ["conversation", "tenant", "bot", "anonymous", "clear", "unknown", "invalid"])
+async def test_widget_invokes_are_scoped_and_invalidated(monkeypatch, change):
+    monkeypatch.setenv("TEAMS_CHART_EXPERIENCE", "html_widget")
+    monkeypatch.setenv("TEAMS_WIDGET_ASSET_BASE_URL", "https://assets.example.invalid/v1")
+
+    async def run(messages):
+        add_chart()
+        return SimpleNamespace(text="Summary")
+
+    context, state, sent, *_ = await turn(channel="msteams", role=RoleTypes.agentic_identity)
+    turns = runner(run)
+    try:
+        await turns.handle(context, state)
+        widget = widget_id(sent)
+        if change == "conversation":
+            context.activity.conversation.id = "other"
+        elif change == "tenant":
+            context.activity.conversation.tenant_id = "other"
+        elif change == "bot":
+            context.activity.recipient.id = "other"
+        elif change == "anonymous":
+            context.identity.is_authenticated = False
+        elif change == "clear":
+            context.activity.text = "/clear"
+            await turns.handle(context, state)
+        name = "execute_code" if change == "unknown" else "drill_chart"
+        result = await widget_invoke(turns, context, state, sent, widget, name, request={"kind": "execute_code"})
+        assert result["isError"] and result["content"][0]["text"]
+        assert turns.agent.run.await_count == 1
+    finally:
+        await turns.close()
+
+
+async def test_widget_clear_during_drill_discards_late_result(monkeypatch):
+    monkeypatch.setenv("TEAMS_CHART_EXPERIENCE", "html_widget")
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def run(messages):
+        started.set()
+        await release.wait()
+        add_chart()
+        return SimpleNamespace(text="Late result")
+
+    context, state, sent, *_ = await turn(channel="msteams", role=RoleTypes.agentic_identity)
+    turns = runner(run)
+    add_token = CALLER.set(SimpleNamespace(bundles=[]))
+    try:
+        add_chart()
+        turns._conversation(context).widgets["widget"] = CALLER.get().bundles[0]
+    finally:
+        CALLER.reset(add_token)
+    request = asyncio.create_task(widget_invoke(
+        turns, context, state, sent, "widget", "drill_chart", request=ChartRequest().model_dump(),
+    ))
+    try:
+        await started.wait()
+        clear_context, clear_state, *_ = await turn(channel="msteams", text="/clear")
+        clear = asyncio.create_task(turns.handle(clear_context, clear_state))
+        await asyncio.sleep(0)
+        release.set()
+        result = await request
+        await clear
+        assert result["isError"] and "cleared" in result["content"][0]["text"]
+        assert not turns._conversation(context).widgets
+    finally:
+        release.set()
+        await turns.close()
+
+
+@pytest.mark.parametrize("detached", [False, True])
+async def test_widget_envelopes_are_complete_messages_after_final(detached):
+    context, _, sent, _, client = await turn(channel="msteams")
+    delivery = ActivityDelivery(context)
+    if detached:
+        assert await delivery.detach()
+    await delivery.finish("Summary", [], ["```html-widget\n{}\n```"])
+    messages = [call.args[1] for call in client.conversations.send_to_conversation.await_args_list] if detached else sent[-2:]
+    assert [a.text for a in messages] == ["Summary", "```html-widget\n{}\n```"]
+    assert messages[-1].type == "message" and not messages[-1].entities
+    assert messages[-1].text_format == "extendedmarkdown"
+
+
+async def test_widget_invoke_uses_conversation_binding_not_unreliable_sender(monkeypatch):
+    monkeypatch.setenv("TEAMS_CHART_EXPERIENCE", "html_widget")
+    context, state, sent, *_ = await turn(channel="msteams")
+    turns = runner(AsyncMock())
+    caller = SimpleNamespace(bundles=[])
+    token = CALLER.set(caller)
+    try:
+        add_chart()
+    finally:
+        CALLER.reset(token)
+    try:
+        turns._conversation(context).widgets["widget"] = caller.bundles[0]
+        context.activity.from_property = None
+        context.activity.service_url = "https://pilot.example.invalid/amer/"
+        context.activity.conversation.tenant_id = None
+        context.activity.channel_data = {"tenant": {"id": "tenant"}}
+        result = await widget_invoke(
+            turns, context, state, sent, "widget", __msteams__={"correlationId": "widget"},
+        )
+        assert not result["isError"]
+        assert len(turns.conversations) == 1
+        turns.agent.run.assert_not_awaited()
+    finally:
+        await turns.close()
+
+
+async def test_widget_uploaded_chart_loads_but_never_drills_into_mock_sales(monkeypatch):
+    monkeypatch.setenv("TEAMS_CHART_EXPERIENCE", "html_widget")
+    context, state, sent, *_ = await turn(channel="msteams")
+    turns = runner(AsyncMock())
+    caller = SimpleNamespace(bundles=[])
+    token = CALLER.set(caller)
+    try:
+        add_chart()
+    finally:
+        CALLER.reset(token)
+    chart = caller.bundles[0]
+    chart.request = FileChartRequest(query={"metric": "amount", "group_by": "department"})
+    turns._conversation(context).widgets["widget"] = chart
+    try:
+        loaded = await widget_invoke(turns, context, state, sent, "widget")
+        assert loaded["structuredContent"]["chart"]["request"]["source"] == "file"
+        rejected = await widget_invoke(
+            turns, context, state, sent, "widget", "drill_chart", request=ChartRequest().model_dump(),
+        )
+        assert rejected["isError"] and "uploaded columns" in rejected["content"][0]["text"]
+        turns.agent.run.assert_not_awaited()
+        assert state.conversation.get_value("chart_history") is None
+    finally:
+        await turns.close()
 
 
 @pytest.mark.parametrize("channel,mode,role,expected", [
@@ -581,6 +833,27 @@ async def test_activity_upload_followups_clear_and_sender_isolation():
         await turns.handle(after[0], after[1])
         await drain(turns)
         assert seen[-1] == (None, ["No file now"])
+    finally:
+        await turns.close()
+
+
+async def test_teams_html_message_rendering_is_not_treated_as_a_file():
+    seen = []
+
+    async def run(messages):
+        seen.append(CALLER.get().table)
+        return SimpleNamespace(text="Synthetic analysis")
+
+    turns = runner(run)
+    try:
+        context, state, sent, *_ = await turn(text="Revenue by region")
+        context.activity.attachments = [
+            Attachment(content_type="text/html", content="<p>Revenue by region</p>"),
+        ]
+        await turns.handle(context, state)
+        await drain(turns)
+        assert seen == [None]
+        assert sent[-1].text == "Synthetic analysis"
     finally:
         await turns.close()
 

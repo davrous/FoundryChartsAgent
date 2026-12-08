@@ -30,16 +30,19 @@ There is no Teams tab.
 | Client | Connection | Experience |
 |---|---|---|
 | Responses API client | Foundry hosted agent, Responses protocol | Static PNG image link and downloadable SVG. This is the default output. |
-| Teams, Microsoft 365 Copilot, or M365 Agents Playground | Foundry hosted agent, Activity Protocol | Native Adaptive Card charts when the chart can be represented; otherwise a PNG image card. Cards can include drill-down actions. |
+| Teams with HTML Widget support | Foundry hosted agent, Activity Protocol | **Default:** interactive SVG, hover details, local filters, SVG download and drill-down. Set `TEAMS_CHART_EXPERIENCE=adaptive_card` for the previous card experience. |
+| Other Activity clients, or Teams in Adaptive Card mode | Foundry hosted agent, Activity Protocol | Native Adaptive Card charts when the chart can be represented; otherwise a PNG image card. Cards can include drill-down actions. |
 | Custom web chat | Web gateway calling the agent's Responses API | Interactive SVG with hover details, client-side filters, SVG download, and drill-down queries. |
 | MCP Apps-capable client | MCP gateway calling the same Responses API | The same interactive component embedded in the host conversation as an MCP App. |
 
 The hosted agent exposes **Responses and Activity**. The optional gateway adds
 web and MCP interfaces; it is an adapter, not a second charting agent.
 Native chart controls and MCP Apps support depend on the client and its version.
-The two Microsoft 365 integration paths are separate: an Activity app renders
-cards/images, while an MCP App integration renders a custom widget in a
-compatible host.
+The Microsoft 365 integration paths remain separate: the Activity app now sends
+HTML Widgets in compatible Teams clients (or cards with the flag), while an MCP
+App integration renders the shared component through a declarative agent.
+HTML Widgets require public static assets and preview support; see the
+[Teams HTML Widget guide](docs/teams-html-widget.md).
 
 **In this guide:** [Experiences](#experiences) · [Architecture](#architecture) ·
 [Run locally](#configure-and-run-locally) · [Deploy](#deploy-to-production) ·
@@ -52,10 +55,18 @@ other tabular data and are not automatically labeled synthetic. Screenshots show
 sample in the identified client; they do not require access to the original
 deployment.
 
-### Native charts in Teams and Microsoft 365
+### Interactive HTML Widgets in Teams
+
+Teams now defaults to the full shared interactive renderer, with hover details,
+category/series filters, SVG download and drill-down, plus reload and supported
+full screen. Set `TEAMS_WIDGET_ASSET_BASE_URL` to the published widget asset
+directory. See [configuration, hosting and verification](docs/teams-html-widget.md).
+The existing MCP Apps and declarative-agent integrations are unchanged.
+
+### Native charts in Teams and Microsoft 365 (Adaptive Card mode)
 
 Ask **"Compare monthly 2025 revenue by region as a line chart."**
-The Activity integration returns a native Adaptive Card chart rather than a
+With `TEAMS_CHART_EXPERIENCE=adaptive_card`, the Activity integration returns a native Adaptive Card chart rather than a
 web page or custom tab.
 
 ![Foundry Charts in Teams, displaying a native Adaptive Card line chart with a regional revenue tooltip](docs/screenshots/teams-adaptivecard-linechart.png)
@@ -74,7 +85,7 @@ it is not the interactive chat widget.
 
 ![Static Responses output showing revenue bars for Americas, Asia Pacific and Europe](docs/screenshots/responses-static-chart.png)
 
-The Activity integration also uses images when a chart has no suitable native
+In Adaptive Card mode, the Activity integration also uses images when a chart has no suitable native
 control. For **"Show a heatmap of revenue by month and region."**, it returns
 an image card with a fallback explanation and data preview.
 
@@ -453,6 +464,7 @@ Deploy the hosted agent first, then configure the client integration you need.
 | Python agent | Microsoft Foundry hosted agents | All production experiences. |
 | Chart artifacts | Private Azure Blob Storage | Images/downloads reachable by remote clients. |
 | Activity integration and app package | Azure Bot registration plus Teams/M365 app | Native cards and image cards in Microsoft 365 clients. |
+| Teams widget JavaScript and CSS | Separate public HTTPS static hosting | Default Teams HTML Widget experience; no public chart data or MCP gateway required. |
 | Web/MCP gateway and built frontend | Separate authenticated HTTPS service | Custom web chat or MCP Apps. Not required for Activity. |
 
 ### 1. Deploy the hosted agent to Foundry
@@ -498,8 +510,10 @@ Protocol** through an Azure Bot registration. It does not require the MCP gatewa
    the ZIP containing the manifest and its two icons.
 4. Upload or distribute the package through your tenant's permitted app
    process. Custom-app policies and administrator approval apply.
-5. Open the app in Teams or Copilot and request a native chart, a drill-down,
-   and an image-fallback chart.
+5. For Teams HTML Widgets, publish the two static assets and configure their
+   URL using the [widget guide](docs/teams-html-widget.md), then request a new
+   chart and drill-down. For clients without widget support, select
+   `TEAMS_CHART_EXPERIENCE=adaptive_card` and verify native and image-fallback cards.
 
 ![Teams installation screen for Foundry Charts, showing the app description, Add button and starter prompts](docs/screenshots/teams-foundrychart-installationscreen.png)
 
@@ -601,8 +615,10 @@ web/MCP view without duplicating its data-retrieval logic.
   `ChartRequest` serialized as a compact JSON string. It must fit the
   **512-character metadata value limit**; larger selections need a different
   contract, such as a server-side saved-query identifier.
-- **Activity:** sends a summary and Adaptive Card attachments. Card
-  `Action.Submit` actions request another aggregation through the agent.
+- **Activity:** Teams defaults to a summary followed by complete HTML Widget
+  messages. Widget invokes load chart data and drill down through the agent.
+  `TEAMS_CHART_EXPERIENCE=adaptive_card` restores Adaptive Card attachments and
+  `Action.Submit` drill actions. Non-Teams Activity clients retain cards.
 - **MCP Apps:** `get_chart` and `drill_chart` reference `ui://charts/app.html`,
   served as `text/html;profile=mcp-app` with resource-level CSP metadata.
   The widget uses the host's tool-call channel for drill-down.
@@ -612,8 +628,13 @@ output-format flag as an authorization decision.
 
 ### Model reasoning summaries
 
-Model calls request `reasoning.summary: auto` without overriding reasoning
-effort. When the model supplies a summary, the Responses adapter preserves it
+Model calls explicitly request `reasoning.effort: medium` and
+`reasoning.summary: auto`. GPT-5.4 mini defaults to reasoning effort `none`, so
+requesting a summary alone does not enable reasoning. See the
+[model reference](https://developers.openai.com/api/docs/models/gpt-5.4-mini).
+Reasoning can increase latency and token consumption.
+
+When the model supplies a summary, the Responses adapter preserves it
 as a separate reasoning item, including streaming summary events; it is not
 mixed into the chart's analysis or final answer. Summary availability and
 length depend on the configured model and request.

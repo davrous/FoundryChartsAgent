@@ -168,6 +168,22 @@ def test_activity_drill_returns_native_card(host):
     assert attachments[0]["content"]["body"][0]["type"] == "Chart.VerticalBar"
 
 
+def test_widget_invoke_route_returns_tool_error_instead_of_unsupported_invoke(host):
+    with TestClient(host) as client:
+        response = client.post("/api/messages", json={
+            "type": "invoke", "name": "htmlwidget/calltool", "id": "test-invoke",
+            "channelId": "emulator", "serviceUrl": "http://localhost:56150/_connector",
+            "from": {"id": "user"}, "recipient": {"id": "bot"},
+            "conversation": {"id": "test-conversation"},
+            "value": {"name": "load_chart", "arguments": {"id": "unknown"}},
+        })
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["responseType"] == "htmlwidget/calltoolresult"
+    assert body["callToolResult"]["isError"]
+    assert "authenticated Teams" in body["callToolResult"]["content"][0]["text"]
+
+
 async def test_framework_tool_revalidates_nested_model(host):
     from agent import CALLER, Caller, create_agent
     from artifact_storage import ArtifactStore
@@ -233,7 +249,7 @@ async def test_reasoning_summary_requested_from_model(host, monkeypatch):
             await service.close()
 
     assert len(requests) == 1
-    assert requests[0]["reasoning"] == {"summary": "auto"}
+    assert requests[0]["reasoning"] == {"effort": "medium", "summary": "auto"}
     assert requests[0]["store"] is False
     assert requests[0]["parallel_tool_calls"] is False
     assert "reasoning.encrypted_content" in requests[0]["include"]

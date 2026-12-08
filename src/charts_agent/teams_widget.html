@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Interactive charts</title>
+  <link rel="stylesheet" href="__ASSET_BASE__/widget.css">
+</head>
+<body>
+  <main id="app" data-widget-id="__WIDGET_ID__" aria-label="Interactive charts">
+    <nav class="chart-toolbar" aria-label="Widget controls">
+      <button id="reload" class="button subtle" type="button">Reload chart</button>
+      <button id="fullscreen" class="button subtle" type="button" disabled>Full screen</button>
+    </nav>
+    <p id="widget-status" role="status">Connecting to Teams...</p>
+    <section id="chart"></section>
+  </main>
+  <script defer src="__ASSET_BASE__/widget.js"></script>
+</body>
+</html>

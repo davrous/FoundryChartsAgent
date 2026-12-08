@@ -364,7 +364,7 @@ class FileToolClient(FunctionInvocationLayer, BaseChatClient):
     """Run the real Agent Framework tool loop without calling a model."""
 
     def _inner_get_response(self, *, messages, stream, options, **kwargs):
-        assert options["reasoning"] == {"summary": "auto"}
+        assert options["reasoning"] == {"effort": "medium", "summary": "auto"}
         query = {"metric": "Sales", "group_by": "Department"}
         calls = [
             ("get_file_schema", {}),

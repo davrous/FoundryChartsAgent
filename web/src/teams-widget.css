@@ -1,0 +1,18 @@
+body { margin: 0; min-width: 280px; background: var(--page); }
+#app { padding: 12px; display: flow-root; }
+body[data-display-mode="fullscreen"] #app { min-height: 100dvh; }
+#widget-status { font-size: 13px; padding: 4px; }
+body[data-theme="light"] {
+  color-scheme: light; --ink: #272131; --muted: #82798c; --surface: #fff;
+  --page: #fcfbfd; --line: #eae6ee; --accent: #7453a7; --accent-soft: #f0eaf9;
+}
+body[data-theme="dark"] {
+  color-scheme: dark; --ink: #ede8f5; --muted: #bfb3ce; --surface: #231f2b;
+  --page: #19161f; --line: #64596e; --accent: #c1a0f4; --accent-soft: #342b43;
+}
+body[data-theme="contrast"] {
+  color-scheme: dark; --ink: #fff; --muted: #fff; --surface: #000;
+  --page: #000; --line: #fff; --accent: #ff0; --accent-soft: #222;
+}
+.button.primary { color: var(--surface); }
+.button.primary:hover { background: var(--accent); filter: brightness(.92); }
