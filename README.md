@@ -528,6 +528,8 @@ Protocol** through an Azure Bot registration. It does not require the MCP gatewa
 not deploy another agent. The app description, icons and conversation starters
 come from the manifest.*
 
+After installing in Teams, try [threads in a channel or a 1:1 chat](#teams-threads-and-foundry-sessions).
+
 ### 3. Host the custom web chat or MCP gateway
 
 Follow the [gateway hosting guide](gateway/README.md#hosting-distinction) and
@@ -704,9 +706,48 @@ the overall work deadline is **100 seconds**. Buffered `expectReplies` clients
 keep an inline result instead. See the [environment example](src/charts_agent/.env.example)
 for the timing settings.
 
-Turns serialize within a conversation; `/clear` cancels pending work and resets
-its history. The sample's background jobs and Activity history are **in-process**.
-For multi-replica or restart-safe operation, add durable jobs/history,
+### Teams threads and Foundry sessions
+
+A thread is a discussion under one top-level message. Following the
+[Teams threading guidance](https://learn.microsoft.com/en-us/microsoftteams/platform/bots/how-to/conversations/agent-chat-threads),
+the sample replies to a top-level message in a thread under it and keeps
+follow-up replies in their existing thread. This is a Teams preview feature
+handled by the sample's Activity Protocol integration.
+
+- **Where the reply appears:** In [activity_delivery.py](src/charts_agent/activity_delivery.py),
+  `TeamsThread` reads `channelData.chat.id` (or `channelData.channel.id`) and
+  `channelData.replyChain.id`, the ID of the thread's first message.
+  `ProactiveSender` uses the authenticated `/replyChains` route for messages
+  such as cards, widgets and background results. A stream opens on that
+  route, then continues with the returned stream ID. If either ID is
+  missing, the sample uses normal conversation delivery.
+- **What the agent remembers:** In [activity_bridge.py](src/charts_agent/activity_bridge.py),
+  `ActivityTurns` uses that same pair of IDs to keep history, uploaded tables,
+  widgets and pending work separate within the existing tenant, bot and user
+  scope. Turns run one at a time within that scope. A new thread doesn't
+  inherit the main chat's history, and `/clear` resets only the current
+  thread's state and cancels its pending work.
+
+A [Foundry hosting session](https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/manage-hosted-sessions)
+is the sandbox where the agent runs, not the history it sees. Foundry
+selects that session before the sample handles the Teams message. Here's
+what we observed with the hosted Activity integration:
+
+| Where you chat | Teams `conversation.id` | Foundry hosting session |
+| --- | --- | --- |
+| Teams channel | Different for each thread | A separate session per thread |
+| 1:1 chat with the agent | The same across threads in the chat; `replyChain.id` distinguishes them | One shared session for the chat |
+
+This is consistent with Foundry routing on the incoming conversation ID
+rather than the thread root, but it isn't a documented routing guarantee.
+The sample treats `conversation.id` as opaque and doesn't choose the session.
+
+**Try it:** Ask different questions in two 1:1 threads, then ask “What were
+my last questions?” in each. The agent uses only that thread's history,
+even if Foundry shows a single session. Separate sessions would isolate
+compute and sandbox files, but aren't needed for separate conversation history.
+The sample's Activity state and background jobs are **in-process**; for
+restart-safe or multi-replica operation, add durable state and jobs,
 conversation coordination and delivery deduplication.
 
 ### Storage, identity, and production hardening

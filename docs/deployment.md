@@ -86,6 +86,7 @@ azd env set --environment "$PROD_ENV" \
   AZURE_AI_PROJECT_ENDPOINT="$PROJECT_ENDPOINT" \
   FOUNDRY_PROJECT_ENDPOINT="$PROJECT_ENDPOINT" \
   AZURE_AI_MODEL_DEPLOYMENT_NAME="$MODEL_DEPLOYMENT" \
+  TOOL_PROGRESS_DELAY_SECONDS=0 \
   ARTIFACT_MODE=blob CHARTS_DEV_MODE=false \
   AZURE_STORAGE_ACCOUNT_URL="https://$STORAGE_ACCOUNT.blob.core.windows.net" \
   AZURE_STORAGE_CONTAINER="$CONTAINER"
@@ -119,6 +120,9 @@ explicitly forwarded from azd to this application's runtime. For example,
 To customize it for hosting, add it to that list as well as setting its azd
 value, then validate and redeploy. Setting it only in local `.env` or azd state
 does not change the deployed app. The supported range is 1-1440 minutes.
+Set `TOOL_PROGRESS_DELAY_SECONDS=0` in production unless deliberately testing
+progress delays. If the value is unset, azd can forward an empty string instead
+of omitting it, which fails the agent's numeric startup validation.
 
 Use an existing private container, or create one only with approval:
 
@@ -402,6 +406,7 @@ Redact credentials and signed URLs before sharing log excerpts.
 | Symptom | Check / resolution |
 |---|---|
 | Hosted startup rejects local artifacts/dev mode | Set production azd values and verify `environmentVariables`; do not package local `.env`. |
+| Hosted startup rejects an empty `TOOL_PROGRESS_DELAY_SECONDS` | Set it to `0` in the production azd environment and redeploy. An active version status alone does not verify session startup. |
 | Blob upload or delegation key fails | Verify `instance_identity.principal_id`, both roles/scopes, propagation and network access. |
 | PNG lacks text but SVG looks correct | Use the shared `sans-serif` configuration; deploy and visually verify a new PNG. Do not change Blob authentication or install Arial as a workaround. |
 | Old behavior after a successful redeploy | Verify the actual version; use both `--new-session` and `--new-conversation`, with explicit `--version`. |

@@ -3,12 +3,14 @@ import logging
 from dataclasses import dataclass
 from time import monotonic
 from typing import Protocol, runtime_checkable
+from urllib.parse import quote
 
 from microsoft_agents.activity import Activity, Attachment, Channels, DeliveryModes, ResourceResponse, StreamInfo
 from microsoft_agents.hosting.core import TurnContext
 from microsoft_agents.hosting.core.app.streaming.streaming_response import StreamingResponse
 from microsoft_agents.hosting.core.channel_adapter import ChannelAdapter
 from microsoft_agents.hosting.core.channel_service_client_factory_base import ChannelServiceClientFactoryBase
+from microsoft_agents.hosting.core.connector.client.connector_client import ConnectorClient
 
 logger = logging.getLogger(__name__)
 
@@ -23,18 +25,48 @@ class ConnectorFactory(ChannelServiceClientFactoryBase, Protocol):
     pass
 
 
+@dataclass(frozen=True)
+class TeamsThread:
+    conversation_id: str
+    root_id: str
+
+    @classmethod
+    def from_context(cls, context: TurnContext) -> "TeamsThread | None":
+        activity = context.activity
+        data = activity.channel_data
+        if not activity.channel_id or activity.channel_id.channel != Channels.ms_teams or not isinstance(data, dict):
+            return None
+        container = data.get(
+            "channel" if activity.conversation and activity.conversation.conversation_type == "channel" else "chat"
+        )
+        chain = data.get("replyChain")
+        container_id = container.get("id") if isinstance(container, dict) else None
+        root_id = chain.get("id") if isinstance(chain, dict) else None
+        if not isinstance(container_id, str) or not container_id or not isinstance(root_id, str) or not root_id:
+            return None
+        return cls(container_id, root_id)
+
+
 class StreamContext(TurnContext):
-    """Observe transport results, including errors the streaming SDK consumes."""
+    """Route thread replies and observe errors the streaming SDK consumes."""
 
     def __init__(self, context: TurnContext) -> None:
         super().__init__(context)
         self.source = context
+        self.thread = TeamsThread.from_context(context)
+        self.sender = ProactiveSender.capture(context) if self.thread else None
         self.send_error: Exception | None = None
         self.final_sent = False
 
     async def send_activities(self, activities: list[Activity]) -> list[ResourceResponse]:
         try:
-            responses = await self.source.send_activities(activities)
+            if self.thread and self.activity.delivery_mode != DeliveryModes.expect_replies:
+                if self.sender is None:
+                    raise RuntimeError("Thread delivery requires the authenticated connector factory")
+                responses = [await self.sender.send(activity) for activity in activities]
+                self.source.responded = True
+            else:
+                responses = await self.source.send_activities(activities)
         except Exception as error:
             self.send_error = error
             raise
@@ -81,7 +113,7 @@ class ProactiveSender:
             return None
         return cls(context, factory, audience)
 
-    async def send(self, activity: Activity) -> None:
+    async def send(self, activity: Activity) -> ResourceResponse:
         identity = self.context.identity
         if identity is None:
             raise RuntimeError("Proactive delivery requires the captured inbound identity")
@@ -99,7 +131,29 @@ class ProactiveSender:
             activity.apply_conversation_reference(reference)
             activity.id = None
             activity.reply_to_id = None
-            await client.conversations.send_to_conversation(reference.conversation.id, activity)
+            thread = TeamsThread.from_context(self.context)
+            if thread:
+                stream = next((entity for entity in activity.entities or [] if isinstance(entity, StreamInfo)), None)
+                if stream:
+                    activity.reply_to_id = reference.activity_id
+                if not stream or not stream.stream_id:
+                    # Agents SDK 1.2 has no reply-chain operation. Reuse its authenticated
+                    # HTTP session so identity and the complete regional service URL stay intact.
+                    if not isinstance(client, ConnectorClient):
+                        raise RuntimeError("Thread delivery requires the Agents SDK HTTP connector")
+                    path = (
+                        f"v3/conversations/{quote(thread.conversation_id, safe='')}"
+                        f"/replyChains/{quote(thread.root_id, safe='')}"
+                    )
+                    async with client.client.post(
+                        path, json=activity.model_dump(by_alias=True, exclude_unset=True, mode="json"),
+                    ) as response:
+                        if response.status >= 300:
+                            logger.error("Activity thread delivery failed: status=%s", response.status)
+                            response.raise_for_status()
+                        body = await response.text()
+                        return ResourceResponse.model_validate_json(body) if body else ResourceResponse()
+            return await client.conversations.send_to_conversation(reference.conversation.id, activity)
         finally:
             await client.close()
 
@@ -108,8 +162,8 @@ class ActivityDelivery:
     """One final response owns both the summary and every chart attachment."""
 
     def __init__(self, context: TurnContext) -> None:
-        self.context = context
         self.stream_context = StreamContext(context)
+        self.context = self.stream_context
         self.stream = StreamingResponse(self.stream_context) if supports_streaming(context) else None
         self.push = ProactiveSender.capture(context)
         self.lock = asyncio.Lock()
@@ -121,8 +175,9 @@ class ActivityDelivery:
         if self.stream is not None:
             self.stream.set_generated_by_ai_label(True)
         logger.info(
-            "Activity delivery: channel=%s mode=%s streaming=%s push_available=%s",
+            "Activity delivery: channel=%s mode=%s streaming=%s push_available=%s threaded=%s",
             context.activity.channel_id, context.activity.delivery_mode, self.stream is not None, self.push is not None,
+            self.stream_context.thread is not None,
         )
 
     def _abandon_stream(self, error: Exception) -> None:

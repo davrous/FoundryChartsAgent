@@ -16,7 +16,7 @@ from microsoft_agents.hosting.core import TurnContext, TurnState
 from microsoft_agents.hosting.core.storage import MemoryStorage
 from pydantic import ValidationError
 
-from activity_delivery import ActivityDelivery
+from activity_delivery import ActivityDelivery, StreamContext, TeamsThread
 from agent import CALLER, Caller
 from contracts import ChartBundle, ChartRequest, FileChartRequest
 from file_inputs import FILE_NOTICE, activity_file, describe_activity
@@ -78,14 +78,20 @@ class ActivityTurns:
         activity = context.activity
         if activity.conversation is None or not activity.conversation.id:
             raise ValueError("Activity requires a conversation id")
+        thread = TeamsThread.from_context(context)
         return (
             activity.service_url or "",
             activity.channel_id.channel if activity.channel_id else "",
             widgets.tenant_id(context),
-            activity.conversation.id,
+            thread.conversation_id if thread else activity.conversation.id,
+            thread.root_id if thread else "",
             (activity.recipient.id or "") if activity.recipient else "",
             (activity.from_property.id or "") if activity.from_property else "",
         )
+
+    @staticmethod
+    def _history_key(key: tuple[str, ...]) -> str:
+        return "chart_history:" + json.dumps(key[1:], separators=(",", ":")) if key[4] else "chart_history"
 
     def _conversation(self, context: TurnContext) -> Conversation:
         key = self._key(context)
@@ -112,9 +118,10 @@ class ActivityTurns:
                 task.cancel()
             await asyncio.gather(*list(slot.tasks), return_exceptions=True)
             async with slot.lock:
-                state.conversation.set_value("chart_history", slot.history)
+                state.conversation.set_value(self._history_key(self._key(context)), slot.history)
                 await state.save(context, force=True)
-                await delivery.finish("Cleared this conversation's chart history and cancelled pending charts.", [])
+                scope = "thread" if TeamsThread.from_context(context) else "conversation"
+                await delivery.finish(f"Cleared this {scope}'s chart history and cancelled pending charts.", [])
             return
         caller = Caller(output="activity")
         value = context.activity.value
@@ -186,7 +193,7 @@ class ActivityTurns:
                         prompt += "\n\n" + FILE_NOTICE
                     history = list(
                         slot.history if slot.history is not None
-                        else state.conversation.get_value("chart_history") or []
+                        else state.conversation.get_value(self._history_key(self._key(context))) or []
                     )
                     messages = [Message(m["role"], [Content.from_text(m["text"])]) for m in history]
                     messages.append(Message("user", [Content.from_text(prompt)]))
@@ -222,7 +229,7 @@ class ActivityTurns:
                     ])
                     slot.history = history[-12:]
                     if caller.table is None:
-                        state.conversation.set_value("chart_history", slot.history)
+                        state.conversation.set_value(self._history_key(self._key(context)), slot.history)
                     # Detached work finishes after AgentApplication's automatic state save.
                     await state.save(context, force=True)
         except widgets.WidgetError as error:
@@ -308,7 +315,7 @@ class ActivityTurns:
                             {"role": "user", "text": f"Render this drill-down: {request.model_dump_json()}"},
                             {"role": "assistant", "text": bundle.summary + "\n" + request.model_dump_json()},
                         ][-12:]
-                        state.conversation.set_value("chart_history", slot.history)
+                        state.conversation.set_value(self._history_key(key), slot.history)
                         await state.save(context, force=True)
                     if generation != slot.generation or self.closed:
                         raise widgets.WidgetError("This chart was cleared while loading. Request a new chart.")
@@ -356,7 +363,7 @@ def build_host(agent: Agent) -> ChartAgentHost:
         logger.error("Activity chart request failed (%s)", type(error).__name__)
         # A new stream would repeat the failure that brought us here; reply once, best-effort.
         try:
-            await context.send_activity(Activity(type="message", text=ERROR_TEXT))
+            await StreamContext(context).send_activity(Activity(type="message", text=ERROR_TEXT))
         except Exception as send_error:
             logger.error("Activity error reply failed (%s)", type(send_error).__name__)
 

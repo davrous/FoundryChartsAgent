@@ -2,8 +2,9 @@ import asyncio
 import base64
 import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
+from aiohttp import ClientSession
 import pytest
 from agent_framework import Agent
 from microsoft_agents.activity import Activity, Attachment, ResourceResponse, RoleTypes
@@ -11,6 +12,7 @@ from microsoft_agents.hosting.core import TurnContext, TurnState
 from microsoft_agents.hosting.core.authorization import ClaimsIdentity
 from microsoft_agents.hosting.core.channel_adapter import ChannelAdapter
 from microsoft_agents.hosting.core.channel_service_client_factory_base import ChannelServiceClientFactoryBase
+from microsoft_agents.hosting.core.connector.client.connector_client import ConnectorClient
 from microsoft_agents.hosting.core.storage import MemoryStorage
 
 from activity_bridge import ActivityOptions, ActivityTurns, ERROR_TEXT, TIMEOUT_TEXT
@@ -22,7 +24,7 @@ import teams_widget as widgets
 
 
 async def turn(conversation="conversation", *, channel="emulator", mode="normal", text="Chart please",
-               storage=None, role=None):
+               storage=None, role=None, channel_data=None):
     sent = []
 
     async def send(context, activities):
@@ -39,8 +41,16 @@ async def turn(conversation="conversation", *, channel="emulator", mode="normal"
         delivery_mode=mode, service_url="https://connector.example.invalid",
         conversation={"id": conversation, "tenantId": "tenant"},
         from_property={"id": "user"}, recipient={"id": "bot", "role": role},
+        channel_data=channel_data,
     ), identity)
-    client = SimpleNamespace(conversations=SimpleNamespace(send_to_conversation=AsyncMock()), close=AsyncMock())
+    client = Mock(spec=ConnectorClient)
+    client.conversations = SimpleNamespace(send_to_conversation=AsyncMock())
+    client.close = AsyncMock()
+    client.client = MagicMock(spec=ClientSession)
+    response = AsyncMock()
+    response.status = 201
+    response.text.return_value = '{"id":"thread-response"}'
+    client.client.post.return_value.__aenter__.return_value = response
     factory = Mock(spec=ChannelServiceClientFactoryBase)
     factory.create_connector_client = AsyncMock(return_value=client)
     context.turn_state[ChannelAdapter.CHANNEL_SERVICE_FACTORY_KEY] = factory
@@ -190,7 +200,7 @@ async def test_widgets_load_and_drill_without_a_model_and_keep_followup_history(
         await turns.close()
 
 
-@pytest.mark.parametrize("change", ["conversation", "tenant", "bot", "anonymous", "clear", "unknown", "invalid"])
+@pytest.mark.parametrize("change", ["conversation", "tenant", "bot", "thread", "anonymous", "clear", "unknown", "invalid"])
 async def test_widget_invokes_are_scoped_and_invalidated(monkeypatch, change):
     monkeypatch.setenv("TEAMS_CHART_EXPERIENCE", "html_widget")
     monkeypatch.setenv("TEAMS_WIDGET_ASSET_BASE_URL", "https://assets.example.invalid/v1")
@@ -200,16 +210,20 @@ async def test_widget_invokes_are_scoped_and_invalidated(monkeypatch, change):
         return SimpleNamespace(text="Summary")
 
     context, state, sent, *_ = await turn(channel="msteams", role=RoleTypes.agentic_identity)
+    if change == "thread":
+        context.activity.channel_data = thread_data("A")
     turns = runner(run)
     try:
         await turns.handle(context, state)
-        widget = widget_id(sent)
+        widget = next(iter(turns._conversation(context).widgets))
         if change == "conversation":
             context.activity.conversation.id = "other"
         elif change == "tenant":
             context.activity.conversation.tenant_id = "other"
         elif change == "bot":
             context.activity.recipient.id = "other"
+        elif change == "thread":
+            context.activity.channel_data = thread_data("B")
         elif change == "anonymous":
             context.identity.is_authenticated = False
         elif change == "clear":
@@ -408,6 +422,125 @@ async def test_non_streaming_progress_and_combined_final():
     assert sent[0].text == "Querying data..."
     assert sent[0].input_hint == "ignoringInput"
     assert sent[-1].text == "Summary" and sent[-1].attachments == [card]
+
+
+def thread_data(root="root/1", *, channel=False):
+    return {
+        "replyChain": {"id": root},
+        "channel" if channel else "chat": {"id": "19:containing@thread"},
+    }
+
+
+@pytest.mark.parametrize("detached", [False, True])
+@pytest.mark.parametrize("role", [None, RoleTypes.agentic_identity])
+@pytest.mark.parametrize("conversation_type", ["personal", "groupChat", "channel"])
+async def test_threaded_delivery_routes_stream_cards_widgets_and_handoff(detached, role, conversation_type):
+    context, _, sent, factory, client = await turn(
+        channel="msteams", role=role, channel_data=thread_data(channel=conversation_type == "channel"),
+    )
+    context.activity.conversation.conversation_type = conversation_type
+    context.activity.service_url = "https://connector.example.invalid/amer/tenant/"
+    delivery = ActivityDelivery(context)
+    card = Attachment(content_type="application/vnd.microsoft.card.adaptive", content={})
+    await delivery.status("Working")
+    if detached:
+        assert await delivery.detach()
+    await delivery.finish("Summary", [card], ["```html-widget\n{}\n```"])
+    posts = client.client.post.call_args_list
+    assert posts
+    assert all(call.args[0] == "v3/conversations/19%3Acontaining%40thread/replyChains/root%2F1"
+               for call in posts)
+    bodies = [call.kwargs["json"] for call in posts]
+    assert bodies[-1]["text"] == "```html-widget\n{}\n```"
+    assert bodies[-1]["textFormat"] == "extendedmarkdown"
+    if role is None:
+        assert bodies[0]["entities"][0]["streamType"] == "informative"
+        # Only the first stream chunk selects the reply chain.
+        finals = [call.args[1] for call in client.conversations.send_to_conversation.await_args_list]
+        assert finals[-1].text == (HANDOVER_TEXT if detached else "Summary")
+        assert all(call.args[0] == "conversation"
+                   for call in client.conversations.send_to_conversation.await_args_list)
+    else:
+        assert bodies[0]["text"] == "Working"
+    assert not sent
+    assert any(body.get("attachments") for body in bodies) or (
+        not detached and role is None and finals[-1].attachments == [card]
+    )
+    assert all(call.args[2] == context.activity.service_url
+               for call in factory.create_connector_client.await_args_list)
+
+
+@pytest.mark.parametrize("failure", ["network", "http"])
+async def test_thread_route_failure_never_falls_back_to_main_chat(failure):
+    context, _, sent, _, client = await turn(
+        channel="msteams", role=RoleTypes.agentic_identity, channel_data=thread_data(),
+    )
+    if failure == "network":
+        client.client.post.side_effect = ConnectionError("Thread unavailable")
+    else:
+        response = client.client.post.return_value.__aenter__.return_value
+        response.status = 404
+        response.raise_for_status = Mock(side_effect=ConnectionError("Thread not found"))
+    delivery = ActivityDelivery(context)
+    with pytest.raises(ConnectionError):
+        await delivery.finish("Summary", [])
+    assert not sent
+    client.conversations.send_to_conversation.assert_not_awaited()
+    client.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize("data", [
+    None, {"chat": {"id": "chat"}}, {"replyChain": {"id": "root"}},
+    {"chat": {"id": "chat"}, "replyChain": {"id": None}},
+])
+async def test_missing_thread_metadata_keeps_existing_delivery(data):
+    context, _, sent, factory, _ = await turn(
+        channel="msteams", role=RoleTypes.agentic_identity, channel_data=data,
+    )
+    await ActivityDelivery(context).finish("Summary", [])
+    assert sent[-1].text == "Summary"
+    factory.create_connector_client.assert_not_awaited()
+
+
+async def test_thread_histories_and_clear_are_isolated(monkeypatch):
+    monkeypatch.setenv("TEAMS_CHART_EXPERIENCE", "adaptive_card")
+    seen = []
+
+    async def run(messages):
+        seen.append((CALLER.get().table, [message.text for message in messages]))
+        return SimpleNamespace(text="Summary")
+
+    storage = MemoryStorage()
+    turns = runner(run, handoff=0.5)
+    try:
+        legacy_context, legacy_state, *_ = await turn(storage=storage, channel="msteams")
+        legacy_state.conversation.set_value("chart_history", [{"role": "user", "text": "Legacy main chat"}])
+        await legacy_state.save(legacy_context, force=True)
+        for root, text in [("A", "First A"), ("B", "First B"), ("A", "Follow A"), ("A", "/clear"),
+                           ("B", "Follow B"), ("A", "Fresh A")]:
+            context, state, _, _, client = await turn(
+                channel="msteams", role=RoleTypes.agentic_identity,
+                text=text, storage=storage, channel_data=thread_data(root),
+            )
+            if text == "Follow A":
+                context.activity.conversation.id = "another-opaque-conversation"
+            await turns.handle(context, state)
+            if text == "/clear":
+                assert "this thread's" in client.client.post.call_args.kwargs["json"]["text"]
+        assert [messages for _, messages in seen] == [
+            ["First A"], ["First B"], ["First A", "Summary\n", "Follow A"],
+            ["First B", "Summary\n", "Follow B"], ["Fresh A"],
+        ]
+        await turns.close()
+        turns = runner(run, handoff=0.5)
+        context, state, *_ = await turn(
+            channel="msteams", role=RoleTypes.agentic_identity, text="Reload B",
+            storage=storage, channel_data=thread_data("B"),
+        )
+        await turns.handle(context, state)
+        assert seen[-1][1] == ["First B", "Summary\n", "Follow B", "Summary\n", "Reload B"]
+    finally:
+        await turns.close()
 
 
 @pytest.mark.parametrize("anonymous", [False, True])
