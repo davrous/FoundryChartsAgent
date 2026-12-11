@@ -78,7 +78,7 @@ export class WidgetBridge {
     if (data?.version !== 1 || data.id !== id || !data.chart) {
       throw new Error("The agent returned an invalid chart widget response.");
     }
-    return data.chart;
+    return { chart: data.chart, depth: Number.isInteger(data.depth) && data.depth > 0 ? data.depth : 0 };
   }
 
   async displayMode(mode) {

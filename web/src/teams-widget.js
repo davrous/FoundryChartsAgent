@@ -43,11 +43,13 @@ async function load() {
     await bridge.connect();
     hostContext(bridge.context);
     observer.observe(root);
-    const bundle = await bridge.call("load_chart", id);
+    const { chart: bundle, depth } = await bridge.call("load_chart", id);
     if (closed) return;
     chart?.destroy();
     chart = createChartView(bundle, {
-      onDrill: (request) => bridge.call("drill_chart", id, request),
+      depth,
+      onDrill: async (request) => (await bridge.call("drill_chart", id, request)).chart,
+      onBack: async () => (await bridge.call("back_chart", id)).chart,
     });
     target.replaceChildren(chart.element);
     status.textContent = "Connected to Teams. Filters run locally; drill-down queries the agent.";

@@ -104,7 +104,8 @@ a region without leaving the conversation.
 
 Select **Europe** under **Explore country within**, then choose **Drill down**.
 The agent queries country-level data for Europe while retaining the channel
-breakdown, and the chart updates in place.
+breakdown, and the chart updates in place. **← Back to …** returns to the
+previous level without another query.
 
 ![Country-level drill-down showing France and Germany split by Online and Retail, with a hover tooltip](docs/screenshots/web-europe-drilldown.png)
 

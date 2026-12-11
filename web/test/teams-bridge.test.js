@@ -35,7 +35,7 @@ test("Teams bridge initializes once and pins parent source and origin", async ()
     respond({}, { origin: "https://attacker.example.invalid" });
     assert.equal(bridge.pending.size, 1);
     respond({ structuredContent: { version: 1, id: "widget", chart: { title: "Revenue" } } });
-    assert.deepEqual(await call, { title: "Revenue" });
+    assert.deepEqual(await call, { chart: { title: "Revenue" }, depth: 0 });
   } finally { bridge.dispose(); }
 });
 
@@ -49,8 +49,13 @@ test("drill-down and full screen use host RPC rather than network APIs", async (
     const call = bridge.call("drill_chart", "widget", request);
     await Promise.resolve();
     assert.deepEqual(sent.at(-1).message.params, { name: "drill_chart", arguments: { id: "widget", request } });
-    respond({ structuredContent: { version: 1, id: "widget", chart: { title: "Europe countries" } } });
-    assert.equal((await call).title, "Europe countries");
+    respond({ structuredContent: { version: 1, id: "widget", chart: { title: "Europe countries" }, depth: 1 } });
+    assert.deepEqual(await call, { chart: { title: "Europe countries" }, depth: 1 });
+    const back = bridge.call("back_chart", "widget");
+    await Promise.resolve();
+    assert.deepEqual(sent.at(-1).message.params, { name: "back_chart", arguments: { id: "widget" } });
+    respond({ structuredContent: { version: 1, id: "widget", chart: { title: "Revenue" }, depth: 0 } });
+    assert.deepEqual(await back, { chart: { title: "Revenue" }, depth: 0 });
     const fullscreen = bridge.displayMode("fullscreen");
     await Promise.resolve();
     assert.equal(sent.at(-1).message.method, "ui/request-display-mode");

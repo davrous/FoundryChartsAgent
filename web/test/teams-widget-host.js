@@ -8,6 +8,7 @@ const initialRows = [
   { x: "Americas", y: 120, series: "Retail", units: 3 },
 ];
 let current;
+const stack = [];
 
 function bundle(request, drilled = false) {
   const rows = drilled ? [
@@ -51,10 +52,15 @@ window.addEventListener("message", (event) => {
       hostCapabilities: {},
     };
   } else if (request.method === "tools/call") {
-    if (request.params.name === "drill_chart") current = bundle(request.params.arguments.request, true);
+    if (request.params.name === "drill_chart") {
+      stack.push(current);
+      current = bundle(request.params.arguments.request, true);
+    } else if (request.params.name === "back_chart" && stack.length) {
+      current = stack.pop();
+    }
     result = window.widgetErrors
       ? { isError: true, content: [{ type: "text", text: "This chart expired or was cleared. Request a new chart." }] }
-      : { structuredContent: { version: 1, id: request.params.arguments.id, chart: current }, isError: false };
+      : { structuredContent: { version: 1, id: request.params.arguments.id, chart: current, depth: stack.length }, isError: false };
   } else if (request.method === "ui/request-display-mode") {
     result = { mode: request.params.mode };
     frame.height = result.mode === "fullscreen" ? "1000" : "820";

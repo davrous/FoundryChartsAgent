@@ -196,6 +196,15 @@ async def test_widgets_load_and_drill_without_a_model_and_keep_followup_history(
         assert "Europe countries" in state.conversation.get_value("chart_history")[-1]["text"]
         loaded_again = await widget_invoke(turns, context, state, sent, widget)
         assert loaded_again["structuredContent"] == drilled["structuredContent"]
+        assert drilled["structuredContent"]["depth"] == 1
+        back = await widget_invoke(turns, context, state, sent, widget, "back_chart")
+        assert not back["isError"]
+        assert back["structuredContent"] == loaded["structuredContent"]
+        assert back["structuredContent"]["depth"] == 0
+        assert service.create.await_count == 2
+        assert state.conversation.get_value("chart_history")[-2]["text"] == "Go back to the previous chart."
+        top = await widget_invoke(turns, context, state, sent, widget, "back_chart")
+        assert top["isError"] and "top level" in top["content"][0]["text"]
     finally:
         await turns.close()
 
@@ -337,6 +346,111 @@ async def test_widget_uploaded_chart_loads_but_never_drills_into_mock_sales(monk
     finally:
         await turns.close()
 
+
+async def test_widget_reloads_and_drills_after_restart_from_persisted_state(monkeypatch, tmp_path):
+    from activity_bridge import DurableStorage, WIDGETS_KEY
+    from agent import ChartOutputMiddleware
+    from chart_service import ChartService
+    from test_protocols import bundle
+
+    monkeypatch.setenv("TEAMS_WIDGET_ASSET_BASE_URL", "https://assets.example.invalid/v1")
+    monkeypatch.setenv("TEAMS_CHART_EXPERIENCE", "html_widget")
+    service = Mock(spec=ChartService)
+    service.create = AsyncMock(side_effect=lambda request: bundle(request))
+    middleware = ChartOutputMiddleware(service)
+
+    async def run(messages):
+        context = SimpleNamespace(stream=False, result=None)
+        await middleware.process(context, AsyncMock(side_effect=AssertionError("No model call")))
+        return SimpleNamespace(text=context.result.text)
+
+    path = tmp_path / "state.json"
+    context, state, sent, *_ = await turn(
+        channel="msteams", role=RoleTypes.agentic_identity, storage=DurableStorage(path),
+    )
+    context.activity.value = {"action": "drill", "request": ChartRequest().model_dump()}
+    turns = runner(run)
+    try:
+        await turns.handle(context, state)
+        widget = widget_id(sent)
+        original = await widget_invoke(turns, context, state, sent, widget)
+    finally:
+        await turns.close()
+    assert "test.png" not in path.read_text(encoding="utf-8")
+
+    # A resumed session has an empty process cache but the same persisted state.
+    turns = runner(run)
+    try:
+        context, state, sent, *_ = await turn(
+            channel="msteams", role=RoleTypes.agentic_identity, storage=DurableStorage(path),
+        )
+        context.activity.from_property = None
+        context.activity.service_url = "https://pilot.example.invalid/emea/"
+        reloaded = await widget_invoke(turns, context, state, sent, widget)
+        assert not reloaded["isError"]
+        assert reloaded["structuredContent"] == original["structuredContent"]
+        request = ChartRequest(title="Europe countries", query={"group_by": "country", "filters": {"region": ["Europe"]}})
+        drilled = await widget_invoke(turns, context, state, sent, widget, "drill_chart", request=request.model_dump())
+        assert not drilled["isError"]
+        history = state.conversation.get_value("chart_history")
+        assert len(history) == 4 and "Europe countries" in history[-1]["text"]
+
+        context, state, sent, *_ = await turn(
+            channel="msteams", role=RoleTypes.agentic_identity, storage=DurableStorage(path),
+        )
+        reloaded = await widget_invoke(turns, context, state, sent, widget)
+        assert reloaded["structuredContent"]["chart"]["request"] == request.model_dump()
+        assert reloaded["structuredContent"]["depth"] == 1
+
+        # Back also works after another restart, from the persisted navigation trail.
+        turns_after_drill = runner(run)
+        try:
+            context, state, sent, *_ = await turn(
+                channel="msteams", role=RoleTypes.agentic_identity, storage=DurableStorage(path),
+            )
+            back = await widget_invoke(turns_after_drill, context, state, sent, widget, "back_chart")
+            assert not back["isError"]
+            assert back["structuredContent"] == original["structuredContent"]
+        finally:
+            await turns_after_drill.close()
+        context, state, sent, *_ = await turn(
+            channel="msteams", role=RoleTypes.agentic_identity, storage=DurableStorage(path),
+        )
+        assert (await widget_invoke(turns, context, state, sent, widget))["structuredContent"]["depth"] == 0
+
+        context, state, sent, *_ = await turn(
+            channel="msteams", role=RoleTypes.agentic_identity, text="/clear", storage=DurableStorage(path),
+        )
+        await turns.handle(context, state)
+        assert state.conversation.get_value(WIDGETS_KEY) == []
+        context, state, sent, *_ = await turn(
+            channel="msteams", role=RoleTypes.agentic_identity, storage=DurableStorage(path),
+        )
+        cleared = await widget_invoke(turns, context, state, sent, widget)
+        assert cleared["isError"] and "cleared" in cleared["content"][0]["text"]
+    finally:
+        await turns.close()
+
+
+async def test_uploaded_widget_charts_are_not_persisted(monkeypatch):
+    from activity_bridge import WIDGETS_KEY
+
+    monkeypatch.setenv("TEAMS_WIDGET_ASSET_BASE_URL", "https://assets.example.invalid/v1")
+    monkeypatch.setenv("TEAMS_CHART_EXPERIENCE", "html_widget")
+
+    async def run(messages):
+        add_chart()
+        CALLER.get().bundles[-1].request = FileChartRequest(query={"metric": "amount", "group_by": "department"})
+        return SimpleNamespace(text="Summary")
+
+    context, state, sent, *_ = await turn(channel="msteams", role=RoleTypes.agentic_identity)
+    turns = runner(run)
+    try:
+        await turns.handle(context, state)
+        assert turns._conversation(context).widgets
+        assert state.conversation.get_value(WIDGETS_KEY) == []
+    finally:
+        await turns.close()
 
 @pytest.mark.parametrize("channel,mode,role,expected", [
     ("msteams", "normal", None, True),

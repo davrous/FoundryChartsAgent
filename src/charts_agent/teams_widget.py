@@ -92,9 +92,9 @@ def markdown(widget_id: str) -> str:
     return "```html-widget\n" + json.dumps(payload, separators=(",", ":")) + "\n```"
 
 
-def result(widget_id: str, bundle: ChartBundle) -> dict:
+def result(widget_id: str, bundle: ChartBundle, depth: int = 0) -> dict:
     return {
-        "version": 1, "id": widget_id,
+        "version": 1, "id": widget_id, "depth": depth,
         "chart": bundle.model_dump(exclude={"images", "adaptive_card", "adaptive_supported", "fallback_reason"}),
     }
 

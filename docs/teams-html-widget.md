@@ -94,6 +94,11 @@ standalone Microsoft 365 Copilot availability.
 - Filters operate only on downloaded aggregate rows; drill-down makes a new
   query and updates Activity follow-up history. Reload retrieves the latest
   successful result for that widget; it does not rerun the model.
+- Each widget keeps a navigation trail of up to eight previous drill levels.
+  **← Back to previous chart** calls `back_chart`, which restores the prior
+  level from that trail without a model call or new query. The trail is stored
+  with the widget record, so Back still works after **Reload chart** or an
+  idle resume. Web chat and MCP Apps keep the trail locally in the renderer.
 - The server requires an SDK-authenticated Teams activity and binds a random
   widget ID to tenant, bot and conversation. Teams may relay widget invokes
   through a different regional service URL, so that URL is not part of the
@@ -101,11 +106,16 @@ standalone Microsoft 365 Copilot availability.
   `activity.from` as proof of the invoking user's identity. Anyone who can
   interact with a chart already shared in that conversation can explore it;
   this is not per-user Entra authorization for a private data backend.
-- The existing bounded, in-process conversation cache retains at most 32
-  widgets per conversation slot. `/clear`, eviction and process restart make
-  them unavailable; request a fresh chart. File-derived chart data is not
-  persisted into shared conversation storage. This sample adds no durable
-  widget registry or multi-instance session routing.
+- A bounded in-process cache serves at most 32 widgets per conversation slot.
+  Each mock-database widget also records its chart data (without image URLs,
+  Adaptive Card or SAS credentials) in Activity conversation state. When
+  hosted (`FOUNDRY_HOSTING_ENVIRONMENT` set), that state is mirrored to
+  `$HOME/.charts_activity_state.json` on the session's persistent volume, so
+  **Reload chart** keeps working after the session idles and resumes in a new
+  container. Locally, state stays in memory. `/clear` removes the
+  conversation's widget records; older widgets beyond 32 are evicted. Charts
+  from uploaded files are not persisted and still expire with the process.
+  This sample adds no multi-instance session routing.
 - `/clear` invalidates in-flight drill results. Busy, malformed, missing,
   unauthorized and failed requests return explicit tool errors. Already
   displayed/downloaded chart data cannot be revoked retroactively.

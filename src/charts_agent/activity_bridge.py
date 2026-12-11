@@ -6,6 +6,7 @@ import os
 from collections import OrderedDict
 from contextlib import suppress
 from dataclasses import dataclass, field
+from pathlib import Path
 from uuid import uuid4
 
 from agent_framework import Agent, Content, Message
@@ -28,6 +29,53 @@ logger = logging.getLogger(__name__)
 
 ERROR_TEXT = "The chart request failed. Check the agent logs and try again."
 TIMEOUT_TEXT = "The chart request timed out. Please narrow the question and try again."
+EXPIRED_TEXT = "This chart expired or was cleared. Request a new chart."
+WIDGETS_KEY = "chart_widgets"
+MAX_TRAIL = 8
+
+
+class DurableStorage(MemoryStorage):
+    """MemoryStorage mirrored to the hosted session's persistent $HOME volume.
+
+    Foundry deprovisions idle sessions; this keeps Activity history and widget
+    references available when the session resumes in a new container.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            state = {}
+        except (OSError, ValueError) as error:
+            logger.warning("Activity state could not be read; starting empty (%s)", type(error).__name__)
+            state = {}
+        super().__init__(state if isinstance(state, dict) else {})
+
+    async def write(self, changes) -> None:
+        await super().write(changes)
+        self._flush()
+
+    async def delete(self, keys) -> None:
+        await super().delete(keys)
+        self._flush()
+
+    def _flush(self) -> None:
+        # Synchronous with no await, so no other coroutine can interleave a write.
+        temporary = self.path.with_name(self.path.name + ".tmp")
+        try:
+            temporary.write_text(json.dumps(self._memory, separators=(",", ":")), encoding="utf-8")
+            os.replace(temporary, self.path)
+        except (OSError, TypeError, ValueError) as error:
+            logger.warning("Activity state could not be persisted (%s)", type(error).__name__)
+
+
+def activity_storage() -> MemoryStorage:
+    if not os.getenv("FOUNDRY_HOSTING_ENVIRONMENT"):
+        return MemoryStorage()
+    path = Path.home() / ".charts_activity_state.json"
+    logger.info("Activity conversation state persisted under the session home directory")
+    return DurableStorage(path)
 
 
 @dataclass(frozen=True)
@@ -63,6 +111,8 @@ class Conversation:
     tasks: set[asyncio.Task[None]] = field(default_factory=set)
     table: Table | None = None
     widgets: OrderedDict[str, ChartBundle] = field(default_factory=OrderedDict)
+    # Previous drill levels per widget, oldest first, so Back can restore them.
+    trails: dict[str, list[ChartBundle]] = field(default_factory=dict)
 
 
 class ActivityTurns:
@@ -93,6 +143,47 @@ class ActivityTurns:
     def _history_key(key: tuple[str, ...]) -> str:
         return "chart_history:" + json.dumps(key[1:], separators=(",", ":")) if key[4] else "chart_history"
 
+    @staticmethod
+    def _binding(key: tuple[str, ...]) -> str:
+        return json.dumps(key[1:-1], separators=(",", ":"))
+
+    @staticmethod
+    def _remember_widget(
+        state: TurnState, binding: str, widget_id: str, bundle: ChartBundle, trail: list[ChartBundle] | None = None,
+    ) -> None:
+        records = [
+            record for record in state.conversation.get_value(WIDGETS_KEY) or []
+            if isinstance(record, dict) and record.get("id") != widget_id
+        ]
+        # File-derived data stays in process memory; image/card fields would persist SAS URLs.
+        if not isinstance(bundle.request, FileChartRequest):
+            records.append({
+                "id": widget_id, "binding": binding,
+                "bundle": bundle.model_dump(mode="json", exclude={"images", "adaptive_card"}),
+                "trail": [item.model_dump(mode="json", exclude={"images", "adaptive_card"}) for item in trail or []],
+            })
+        state.conversation.set_value(WIDGETS_KEY, records[-widgets.MAX_WIDGETS:])
+
+    @staticmethod
+    def _stored_widget(
+        state: TurnState, binding: str, widget_id: str,
+    ) -> tuple[ChartBundle, list[ChartBundle]] | None:
+        record = next((
+            record for record in state.conversation.get_value(WIDGETS_KEY) or []
+            if isinstance(record, dict) and record.get("id") == widget_id and record.get("binding") == binding
+        ), None)
+        if record is None:
+            return None
+        try:
+            bundle, *trail = (
+                ChartBundle.model_validate({**item, "images": {}, "adaptive_card": {}})
+                for item in [record["bundle"], *(record.get("trail") or [])]
+            )
+            return bundle, trail
+        except (KeyError, TypeError, ValidationError):
+            logger.warning("Stored chart widget record is invalid")
+            return None
+
     def _conversation(self, context: TurnContext) -> Conversation:
         key = self._key(context)
         if key not in self.conversations:
@@ -114,11 +205,23 @@ class ActivityTurns:
             slot.history = []
             slot.table = None
             slot.widgets.clear()
+            slot.trails.clear()
+            key = self._key(context)
+            binding = self._binding(key)
+            # Persisted widgets are conversation-scoped, so clear sibling in-memory caches too.
+            for other_key, other in self.conversations.items():
+                if other_key[1:-1] == key[1:-1]:
+                    other.widgets.clear()
+                    other.trails.clear()
             for task in list(slot.tasks):
                 task.cancel()
             await asyncio.gather(*list(slot.tasks), return_exceptions=True)
             async with slot.lock:
-                state.conversation.set_value(self._history_key(self._key(context)), slot.history)
+                state.conversation.set_value(self._history_key(key), slot.history)
+                state.conversation.set_value(WIDGETS_KEY, [
+                    record for record in state.conversation.get_value(WIDGETS_KEY) or []
+                    if isinstance(record, dict) and record.get("binding") != binding
+                ])
                 await state.save(context, force=True)
                 scope = "thread" if TeamsThread.from_context(context) else "conversation"
                 await delivery.finish(f"Cleared this {scope}'s chart history and cancelled pending charts.", [])
@@ -210,12 +313,15 @@ class ActivityTurns:
                         )
                     if caller.bundles and widgets.enabled(context):
                         widgets.require_teams(context)
+                        binding = self._binding(self._key(context))
                         for bundle in caller.bundles:
                             widget_id = uuid4().hex
                             widget_messages.append(widgets.markdown(widget_id))
                             slot.widgets[widget_id] = bundle
+                            self._remember_widget(state, binding, widget_id, bundle)
                         while len(slot.widgets) > widgets.MAX_WIDGETS:
-                            slot.widgets.popitem(last=False)
+                            evicted, _ = slot.widgets.popitem(last=False)
+                            slot.trails.pop(evicted, None)
                     attachments = [] if widget_messages else [Attachment(
                         content_type="application/vnd.microsoft.card.adaptive",
                         content=bundle.adaptive_card,
@@ -269,21 +375,29 @@ class ActivityTurns:
             if self.closed:
                 raise widgets.WidgetError("The agent is shutting down. Please retry.")
             value = context.activity.value
-            if not isinstance(value, dict) or value.get("name") not in {"load_chart", "drill_chart"}:
-                raise widgets.WidgetError("This widget only supports loading and drilling into charts.")
+            if not isinstance(value, dict) or value.get("name") not in {"load_chart", "drill_chart", "back_chart"}:
+                raise widgets.WidgetError("This widget only supports loading, drilling into and going back in charts.")
             arguments = value.get("arguments")
             if not isinstance(arguments, dict) or not isinstance(arguments.get("id"), str):
                 raise widgets.WidgetError("The chart widget identifier is invalid.")
             widget_id = arguments["id"]
             # Widget invokes do not reliably carry the originating user's identity,
             # and Teams may relay them through a different regional service URL.
-            binding = self._key(context)[1:-1]
+            binding_key = self._key(context)[1:-1]
+            binding = json.dumps(binding_key, separators=(",", ":"))
             entry = next((
                 (key, item) for key, item in self.conversations.items()
-                if key[1:-1] == binding and widget_id in item.widgets
+                if key[1:-1] == binding_key and widget_id in item.widgets
             ), None)
+            stored = None
             if entry is None:
-                raise widgets.WidgetError("This chart expired or was cleared. Request a new chart.")
+                # After an idle resume or restart, the process cache is empty but session state survives.
+                stored = self._stored_widget(state, binding, widget_id)
+                if stored is None:
+                    raise widgets.WidgetError(EXPIRED_TEXT)
+                entry = next((
+                    (key, item) for key, item in self.conversations.items() if key[1:-1] == binding_key
+                ), None) or (self._key(context), self._conversation(context))
             key, slot = entry
             self.conversations.move_to_end(key)
             generation = slot.generation
@@ -291,35 +405,53 @@ class ActivityTurns:
                 raise widgets.WidgetError("This conversation is busy. Please retry after the current chart.")
             async with asyncio.timeout(min(25, self.options.turn_timeout)):
                 async with slot.lock:
-                    bundle = slot.widgets.get(widget_id)
+                    if stored is None:
+                        bundle, trail = slot.widgets.get(widget_id), slot.trails.get(widget_id, [])
+                    else:
+                        bundle, trail = stored
                     if bundle is None or generation != slot.generation:
-                        raise widgets.WidgetError("This chart expired or was cleared. Request a new chart.")
-                    if value["name"] == "drill_chart":
-                        if isinstance(bundle.request, FileChartRequest) or slot.table is not None:
-                            raise widgets.WidgetError("Use a follow-up question to explore uploaded columns.")
-                        request = ChartRequest.model_validate(arguments.get("request"))
-                        caller = Caller(output="activity", request=request)
-                        token = CALLER.set(caller)
-                        try:
-                            await self.agent.run([Message("user", [Content.from_text("Render this drill-down.")])])
-                        finally:
-                            CALLER.reset(token)
-                        if len(caller.bundles) != 1:
-                            raise widgets.WidgetError("The agent did not return the requested chart.")
+                        raise widgets.WidgetError(EXPIRED_TEXT)
+                    if value["name"] in {"drill_chart", "back_chart"}:
+                        if value["name"] == "drill_chart":
+                            if isinstance(bundle.request, FileChartRequest) or slot.table is not None:
+                                raise widgets.WidgetError("Use a follow-up question to explore uploaded columns.")
+                            request = ChartRequest.model_validate(arguments.get("request"))
+                            caller = Caller(output="activity", request=request)
+                            token = CALLER.set(caller)
+                            try:
+                                await self.agent.run([Message("user", [Content.from_text("Render this drill-down.")])])
+                            finally:
+                                CALLER.reset(token)
+                            if len(caller.bundles) != 1:
+                                raise widgets.WidgetError("The agent did not return the requested chart.")
+                            trail = [*trail, bundle][-MAX_TRAIL:]
+                            bundle = caller.bundles[0]
+                            note = f"Render this drill-down: {request.model_dump_json()}"
+                        else:
+                            if not trail:
+                                raise widgets.WidgetError("This chart is already at the top level.")
+                            *trail, bundle = trail
+                            note = "Go back to the previous chart."
                         if generation != slot.generation or self.closed:
                             raise widgets.WidgetError("This chart was cleared while loading. Request a new chart.")
-                        bundle = caller.bundles[0]
-                        slot.widgets[widget_id] = bundle
+                        if stored is None:
+                            slot.widgets[widget_id] = bundle
+                            slot.trails[widget_id] = trail
+                        self._remember_widget(state, binding, widget_id, bundle, trail)
+                        history = slot.history if slot.history is not None else (
+                            state.conversation.get_value(self._history_key(key)) or []
+                        )
                         slot.history = [
-                            *(slot.history or []),
-                            {"role": "user", "text": f"Render this drill-down: {request.model_dump_json()}"},
-                            {"role": "assistant", "text": bundle.summary + "\n" + request.model_dump_json()},
+                            *history,
+                            {"role": "user", "text": note},
+                            {"role": "assistant", "text": bundle.summary + "\n" + bundle.request.model_dump_json()},
                         ][-12:]
                         state.conversation.set_value(self._history_key(key), slot.history)
-                        await state.save(context, force=True)
+                        # Widget invokes may omit the sender, so user-scoped state cannot be saved.
+                        await state.conversation.save(context, force=True)
                     if generation != slot.generation or self.closed:
                         raise widgets.WidgetError("This chart was cleared while loading. Request a new chart.")
-                    body = widgets.tool_response(widgets.result(widget_id, bundle))
+                    body = widgets.tool_response(widgets.result(widget_id, bundle, len(trail)))
         except (widgets.WidgetError, ValidationError) as error:
             logger.warning("Teams chart widget request rejected (%s)", type(error).__name__)
             text = str(error) if isinstance(error, widgets.WidgetError) else "The drill-down request is invalid."
@@ -350,7 +482,7 @@ class ChartAgentHost(ActivityAgentServerHost, ResponsesHostServer):
 
 
 def build_host(agent: Agent) -> ChartAgentHost:
-    host = ChartAgentHost(agent=agent, storage=MemoryStorage())
+    host = ChartAgentHost(agent=agent, storage=activity_storage())
     host.activity_turns = ActivityTurns(agent, ActivityOptions.from_env())
     host.agent_app.activity("message")(host.activity_turns.handle)
     host.agent_app.add_route(

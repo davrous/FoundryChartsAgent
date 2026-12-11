@@ -10,12 +10,31 @@ export function element(tag, className, text) {
   return result;
 }
 
-export function createChartView(bundle, { onDrill } = {}) {
+export function createChartView(bundle, { onDrill, onBack, depth = 0 } = {}) {
   const root = element("article", "chart-card");
   let view;
   let disposed = false;
   let renderVersion = 0;
   let busy = false;
+  // Without onBack, previous levels are kept locally; with it, the host owns the navigation stack.
+  const trail = [];
+  let remoteDepth = onBack ? Math.max(0, Number(depth) || 0) : 0;
+  const canGoBack = () => (onBack ? remoteDepth > 0 : trail.length > 0);
+
+  async function navigate(buttons, message, action) {
+    if (busy) return;
+    busy = true;
+    buttons.forEach((button) => { button.disabled = true; });
+    status.classList.remove("error");
+    status.textContent = message;
+    try {
+      const next = await action();
+      if (!disposed && next) await render(next);
+    } finally {
+      busy = false;
+      buttons.forEach((button) => { button.disabled = false; });
+    }
+  }
   const tooltip = element("div", "chart-tooltip");
   tooltip.hidden = true;
   tooltip.setAttribute("role", "tooltip");
@@ -108,37 +127,51 @@ export function createChartView(bundle, { onDrill } = {}) {
     root.append(heading, summary, toolbar, canvas, status);
     const nextDimensions = { region: "country", country: "product", category: "product", channel: "region", month: "region" };
     let select;
-    if (onDrill && bundle.request.source !== "file" && nextDimensions[bundle.request.query.group_by]) {
+    const drillable = onDrill && bundle.request.source !== "file" && nextDimensions[bundle.request.query.group_by];
+    if (drillable || canGoBack()) {
       const drillBar = element("div", "drill-bar");
-      const label = element("label", "drill-label", `Explore ${nextDimensions[bundle.request.query.group_by]} within`);
-      select = element("select", "select");
-      select.setAttribute("aria-label", "Category to drill into");
-      for (const x of categoryChoices) {
-        const option = element("option", "", x);
-        option.value = x;
-        select.append(option);
+      const buttons = [];
+      if (canGoBack()) {
+        const previous = onBack ? "previous chart" : trail.at(-1).title;
+        const back = element("button", "button", `← Back to ${previous}`);
+        back.type = "button";
+        back.setAttribute("aria-label", `Back to ${previous}`);
+        back.addEventListener("click", () => {
+          void navigate(buttons, "Returning to the previous chart…", async () => {
+            if (!onBack) return trail.pop();
+            const result = await onBack();
+            remoteDepth = Math.max(0, remoteDepth - 1);
+            return result;
+          }).catch(reportError);
+        });
+        buttons.push(back);
+        drillBar.append(back);
       }
-      const drill = element("button", "button primary", "Drill down ↗");
-      drill.type = "button";
-      drill.disabled = !categoryChoices.length;
-      drill.addEventListener("click", () => {
-        void (async () => {
-          if (busy) return;
-          busy = true;
-          drill.disabled = true;
-          status.classList.remove("error");
-          status.textContent = "Requesting a new chart from the hosted agent…";
-          try {
+      if (drillable) {
+        const label = element("label", "drill-label", `Explore ${nextDimensions[bundle.request.query.group_by]} within`);
+        select = element("select", "select");
+        select.setAttribute("aria-label", "Category to drill into");
+        for (const x of categoryChoices) {
+          const option = element("option", "", x);
+          option.value = x;
+          select.append(option);
+        }
+        const drill = element("button", "button primary", "Drill down ↗");
+        drill.type = "button";
+        drill.addEventListener("click", () => {
+          void navigate(buttons, "Requesting a new chart from the hosted agent…", async () => {
+            const previous = bundle;
             const result = await onDrill(drillRequest(bundle, select.value));
-            if (!disposed) await render(result);
-          } finally {
-            busy = false;
-            drill.disabled = false;
-          }
-        })().catch(reportError);
-      });
-      label.append(select);
-      drillBar.append(label, drill);
+            if (onBack) remoteDepth += 1;
+            else trail.push(previous);
+            return result;
+          }).catch(reportError);
+        });
+        buttons.push(drill);
+        label.append(select);
+        drillBar.append(label, drill);
+        drill.disabled = !categoryChoices.length;
+      }
       root.append(drillBar);
     }
     root.append(element("p", "chart-footnote", bundle.request.source === "file"
