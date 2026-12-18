@@ -29,7 +29,7 @@ switch ($Command) {
     "playground" {
         Invoke-RestMethod "http://localhost:$AgentPort/health" | Out-Null
         $ServiceUrl = if ($env:PLAYGROUND_SERVICE_URL) { $env:PLAYGROUND_SERVICE_URL } else { "http://localhost:56150/_connector" }
-        agentsplayground -e "http://localhost:$AgentPort/api/messages" --service-url $ServiceUrl @ExtraArgs
+        agentsplayground -e "http://localhost:$AgentPort/activity/messages" --service-url $ServiceUrl @ExtraArgs
         Check-Exit
     }
     "test" { & $Python -m pytest @ExtraArgs; Check-Exit }

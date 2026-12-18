@@ -424,6 +424,17 @@ applicable checks. The font fix passed 58 targeted chart tests and a fontless
 Linux rendering check; a fresh production PNG visibly included its title,
 axes and legend, and all 21 SVG text elements used `sans-serif`.
 
+On **2026-12-18**, the SDK refresh (`azure-ai-agentserver-activity` 1.0.0,
+`-core` 2.4.0, `-responses` 2.5.0, Microsoft 365 Agents SDK 1.11.0,
+`agent-framework-core` 1.28.0) was deployed as version **19**. 277 local tests,
+Ruff and doctor (10 passed, 3 skipped) succeeded. A fresh Responses chart
+returned the expected regional totals, a visibly correct 960 x 540 PNG, a
+`sans-serif` SVG and read-only HTTPS SAS; a follow-up turn drilled into Europe.
+Logs showed the Activity host in `m365` mode and Foundry state stores in use.
+Version 18 exposed a duplicated streamed summary: agent-framework now sends
+text deltas followed by a completed part with `merge_mode="replace"`, which the
+chart middleware must honour. Teams/Copilot acceptance was not re-run.
+
 This is a dated verification record, not a promise about the currently active
 version. Discover current state with `show`; do not hard-code version 2, a prior
 principal ID or a historical image URL into deployment scripts. No evaluation

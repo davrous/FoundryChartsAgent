@@ -34,7 +34,7 @@ case "$verb" in
         command -v agentsplayground >/dev/null || die "Install Microsoft 365 Agents Playground first."
         curl -fsS --max-time 3 "http://localhost:$PORT/health" >/dev/null ||
             die "Run ./chartagent dev (or start) first."
-        exec agentsplayground -e "http://localhost:$PORT/api/messages" \
+        exec agentsplayground -e "http://localhost:$PORT/activity/messages" \
             --service-url "${PLAYGROUND_SERVICE_URL:-http://localhost:56150/_connector}" "$@"
         ;;
     rebuild)

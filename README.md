@@ -405,13 +405,20 @@ your own client.
 
 ### 5. Try the Activity experience in M365 Agents Playground
 
+Playground is an anonymous local channel, so the default Teams HTML Widget
+experience (which requires an authenticated Teams tenant and public HTTPS widget
+assets) replies with a configuration message. Start the agent with
+`TEAMS_CHART_EXPERIENCE=adaptive_card` for Playground testing, for example
+`TEAMS_CHART_EXPERIENCE=adaptive_card ./chartagent dev` (PowerShell:
+`$env:TEAMS_CHART_EXPERIENCE='adaptive_card'; ./chartagent.ps1 dev`).
+
 With Playground installed and the agent running, open another terminal:
 
 ```bash
 ./chartagent playground
 ```
 
-The launcher connects Playground to `http://localhost:8088/api/messages`
+The launcher connects Playground to `http://localhost:8088/activity/messages`
 and configures its local connector callback. Ask for a revenue-by-region bar
 chart, then select **Explore Europe** to issue a country-level query.
 
@@ -425,8 +432,9 @@ chart, then select **Explore Europe** to issue a country-level query.
 </details>
 
 Use **`/clear`** to reset Activity conversation history and cancel pending work
-for that conversation. Both `/api/messages` and `/activity/messages` are
-handled by the Activity host.
+for that conversation. The Activity host serves `POST /activity/messages`
+only; the legacy `/api/messages` route was removed in
+`azure-ai-agentserver-activity` 1.0.
 
 ### 6. Connect an MCP Apps client
 
@@ -718,7 +726,9 @@ handled by the sample's Activity Protocol integration.
 - **Where the reply appears:** In [activity_delivery.py](src/charts_agent/activity_delivery.py),
   `TeamsThread` reads `channelData.chat.id` (or `channelData.channel.id`) and
   `channelData.replyChain.id`, the ID of the thread's first message.
-  `ProactiveSender` uses the authenticated `/replyChains` route for messages
+  `ProactiveSender` resumes the turn with the SDK's
+  `continue_conversation_with_claims` (authenticated turns only) and uses the
+  authenticated `/replyChains` route for messages
   such as cards, widgets and background results. A stream opens on that
   route, then continues with the returned stream ID. If either ID is
   missing, the sample uses normal conversation delivery.

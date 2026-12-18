@@ -6,15 +6,13 @@ import os
 from collections import OrderedDict
 from contextlib import suppress
 from dataclasses import dataclass, field
-from pathlib import Path
 from uuid import uuid4
 
 from agent_framework import Agent, Content, Message
-from agent_framework_foundry_hosting import ResponsesHostServer
+from agent_framework.foundry import ResponsesHostServer
 from azure.ai.agentserver.activity import ActivityAgentServerHost
 from microsoft_agents.activity import Activity, Attachment
 from microsoft_agents.hosting.core import TurnContext, TurnState
-from microsoft_agents.hosting.core.storage import MemoryStorage
 from pydantic import ValidationError
 
 from activity_delivery import ActivityDelivery, StreamContext, TeamsThread
@@ -32,50 +30,6 @@ TIMEOUT_TEXT = "The chart request timed out. Please narrow the question and try 
 EXPIRED_TEXT = "This chart expired or was cleared. Request a new chart."
 WIDGETS_KEY = "chart_widgets"
 MAX_TRAIL = 8
-
-
-class DurableStorage(MemoryStorage):
-    """MemoryStorage mirrored to the hosted session's persistent $HOME volume.
-
-    Foundry deprovisions idle sessions; this keeps Activity history and widget
-    references available when the session resumes in a new container.
-    """
-
-    def __init__(self, path: Path) -> None:
-        self.path = path
-        try:
-            state = json.loads(path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            state = {}
-        except (OSError, ValueError) as error:
-            logger.warning("Activity state could not be read; starting empty (%s)", type(error).__name__)
-            state = {}
-        super().__init__(state if isinstance(state, dict) else {})
-
-    async def write(self, changes) -> None:
-        await super().write(changes)
-        self._flush()
-
-    async def delete(self, keys) -> None:
-        await super().delete(keys)
-        self._flush()
-
-    def _flush(self) -> None:
-        # Synchronous with no await, so no other coroutine can interleave a write.
-        temporary = self.path.with_name(self.path.name + ".tmp")
-        try:
-            temporary.write_text(json.dumps(self._memory, separators=(",", ":")), encoding="utf-8")
-            os.replace(temporary, self.path)
-        except (OSError, TypeError, ValueError) as error:
-            logger.warning("Activity state could not be persisted (%s)", type(error).__name__)
-
-
-def activity_storage() -> MemoryStorage:
-    if not os.getenv("FOUNDRY_HOSTING_ENVIRONMENT"):
-        return MemoryStorage()
-    path = Path.home() / ".charts_activity_state.json"
-    logger.info("Activity conversation state persisted under the session home directory")
-    return DurableStorage(path)
 
 
 @dataclass(frozen=True)
@@ -477,12 +431,15 @@ class ActivityTurns:
         self.conversations.clear()
 
 
-class ChartAgentHost(ActivityAgentServerHost, ResponsesHostServer):
+class ChartAgentHost(ResponsesHostServer, ActivityAgentServerHost):
+    """Responses and Activity protocols composed with cooperative multiple inheritance."""
+
     activity_turns: ActivityTurns
 
 
 def build_host(agent: Agent) -> ChartAgentHost:
-    host = ChartAgentHost(agent=agent, storage=activity_storage())
+    # Activity state uses the SDK default: durable FoundryStorage when hosted, memory locally.
+    host = ChartAgentHost(agent)
     host.activity_turns = ActivityTurns(agent, ActivityOptions.from_env())
     host.agent_app.activity("message")(host.activity_turns.handle)
     host.agent_app.add_route(

@@ -179,7 +179,7 @@ async def test_request_context_isolated(host):
 
 def test_activity_drill_returns_native_card(host):
     with TestClient(host) as client:
-        response = client.post("/api/messages", json={
+        response = client.post("/activity/messages", json={
             "type": "message", "id": "test-message", "channelId": "emulator",
             "serviceUrl": "http://localhost:56150/_connector",
             "from": {"id": "user"}, "recipient": {"id": "bot"},
@@ -200,7 +200,7 @@ def test_activity_drill_returns_native_card(host):
 
 def test_widget_invoke_route_returns_tool_error_instead_of_unsupported_invoke(host):
     with TestClient(host) as client:
-        response = client.post("/api/messages", json={
+        response = client.post("/activity/messages", json={
             "type": "invoke", "name": "htmlwidget/calltool", "id": "test-invoke",
             "channelId": "emulator", "serviceUrl": "http://localhost:56150/_connector",
             "from": {"id": "user"}, "recipient": {"id": "bot"},
@@ -353,3 +353,24 @@ async def test_stream_creates_and_consumes_upstream_in_producer_context(monkeypa
         "function_call", "function_result", "text",
     ]
     assert updates[-1].contents[0].text.startswith("### What stands out")
+
+
+async def test_stream_honours_completed_text_replacing_deltas():
+    from agent_framework import AgentResponse, AgentResponseUpdate, Content, ResponseStream
+    from agent import ChartOutputMiddleware
+
+    async def upstream():
+        for delta in ("### Insight", "\n\n- Europe leads."):
+            yield AgentResponseUpdate(message_id="msg-1", contents=[Content.from_text(delta, merge_mode="append")])
+        yield AgentResponseUpdate(message_id="msg-1", contents=[
+            Content.from_text("### Insight\n\n- Europe leads.", merge_mode="replace"),
+        ])
+
+    context = SimpleNamespace(stream=True, result=None)
+
+    async def call_next():
+        context.result = ResponseStream(upstream(), finalizer=AgentResponse.from_updates)
+
+    await ChartOutputMiddleware(AsyncMock()).process(context, call_next)
+    updates = [update async for update in context.result]
+    assert updates[-1].contents[0].text.count("Europe leads") == 1

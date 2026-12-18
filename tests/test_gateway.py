@@ -264,7 +264,7 @@ async def test_mcp_tool_and_resource_metadata_and_direct_drill(bundle):
     assert {tool.name for tool in tools} == {"get_chart", "drill_chart"}
     assert all(tool.meta["ui"]["resourceUri"] == RESOURCE_URI for tool in tools)
     resources = await mcp.list_resources()
-    assert resources[0].mimeType == RESOURCE_MIME
+    assert resources[0].mime_type == RESOURCE_MIME
     assert resources[0].meta["ui"]["csp"] == {"connectDomains": [], "resourceDomains": []}
     if (Settings().web_dist / "mcp-app.html").is_file():
         content = list(await mcp.read_resource(RESOURCE_URI))[0]

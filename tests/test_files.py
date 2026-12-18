@@ -543,7 +543,7 @@ def test_real_responses_host_file_tool_loop_and_formatting(file_host, stream, ex
 
 def test_real_activity_host_file_tool_loop_returns_native_card(file_host):
     with TestClient(file_host) as client:
-        response = client.post("/api/messages", json={
+        response = client.post("/activity/messages", json={
             "type": "message", "id": "test-file-message", "channelId": "emulator",
             "serviceUrl": "http://localhost:56150/_connector",
             "from": {"id": "user"}, "recipient": {"id": "bot"},

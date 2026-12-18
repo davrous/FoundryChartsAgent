@@ -42,7 +42,7 @@ def enabled(context: TurnContext) -> bool:
 def require_teams(context: TurnContext) -> None:
     activity = context.activity
     if (
-        context.identity is None or not context.identity.is_authenticated
+        context.identity is None or context.identity.allow_anonymous
         or not activity.channel_id or activity.channel_id.channel != "msteams"
         or activity.conversation is None or not tenant_id(context)
         or not activity.conversation.id or activity.recipient is None or not activity.recipient.id

@@ -4,8 +4,8 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
-from mcp.server.fastmcp import FastMCP
-from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.applications import Starlette
@@ -114,17 +114,9 @@ def create_app(settings: Settings | None = None, agent_client: AgentClient | Non
     client = agent_client or AgentClient(settings)
     host = urlsplit(settings.origin).hostname
     allowed_hosts = [host] if not settings.dev_mode else ["localhost", "127.0.0.1", "[::1]"]
-    mcp = FastMCP(
+    mcp = MCPServer(
         "Foundry Charts",
         instructions="Query the hosted sales analyst. All data are fictional 2025 sales.",
-        stateless_http=True,
-        json_response=True,
-        streamable_http_path="/mcp",
-        transport_security=TransportSecuritySettings(
-            enable_dns_rebinding_protection=True,
-            allowed_hosts=[f"{item}:*" for item in allowed_hosts] + allowed_hosts,
-            allowed_origins=list(settings.allowed_origins | set(settings.mcp_origins)),
-        ),
     )
 
     @mcp.tool(meta=UI_META, structured_output=True)
@@ -185,7 +177,16 @@ def create_app(settings: Settings | None = None, agent_client: AgentClient | Non
     async def agent_error(request: Request, exc: AgentError):
         return JSONResponse({"error": str(exc)}, status_code=exc.status_code)
 
-    mcp_app = mcp.streamable_http_app()
+    mcp_app = mcp.streamable_http_app(
+        stateless_http=True,
+        json_response=True,
+        streamable_http_path="/mcp",
+        transport_security=TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=[f"{item}:*" for item in allowed_hosts] + allowed_hosts,
+            allowed_origins=list(settings.allowed_origins | set(settings.mcp_origins)),
+        ),
+    )
 
     @asynccontextmanager
     async def lifespan(app):

@@ -70,7 +70,7 @@ class ChartOutputMiddleware(AgentMiddleware):
                 token = CALLER.set(caller)
                 producer = None
                 try:
-                    buffered = []
+                    buffered: dict[str | None, str] = {}
                     queue: asyncio.Queue[AgentResponseUpdate | Exception | object] = asyncio.Queue()
                     finished = object()
                     requested_chart = caller.request
@@ -84,7 +84,12 @@ class ChartOutputMiddleware(AgentMiddleware):
                             if not isinstance(context.result, ResponseStream):
                                 raise TypeError("Expected an Agent Framework response stream")
                             async for update in context.result:
-                                buffered.extend(c.text for c in update.contents if c.type == "text" and c.text)
+                                for c in update.contents:
+                                    if c.type == "text" and c.text:
+                                        # Text deltas append; a completed part replaces its message text.
+                                        key = update.message_id
+                                        prefix = "" if c.merge_mode == "replace" else buffered.get(key, "")
+                                        buffered[key] = prefix + c.text
                                 update.contents = [c for c in update.contents if c.type != "text"]
                                 if update.contents:
                                     await queue.put(update)
@@ -102,7 +107,7 @@ class ChartOutputMiddleware(AgentMiddleware):
                             raise item
                         yield item
                     await producer
-                    text = final_text(caller, "".join(buffered))
+                    text = final_text(caller, "".join(buffered.values()))
                     yield AgentResponseUpdate(
                         role="assistant", contents=[Content.from_text(text)],
                         message_id=f"chart-{uuid4().hex}",
@@ -218,6 +223,8 @@ def create_agent(service: ChartService, endpoint: str, model: str) -> Agent:
         default_options={
             "store": False, "allow_multiple_tool_calls": False,
             "reasoning": {"effort": "medium", "summary": "auto"},
+            # store=False: tool-loop reasoning replay needs the encrypted item (FoundryChatClient 2.x is opt-in).
+            "include": ["reasoning.encrypted_content"],
         },
         instructions=(
             "You analyze a FICTIONAL sales database for 2025 OR an attached CSV/XLSX table. "

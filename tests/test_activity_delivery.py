@@ -8,10 +8,9 @@ from aiohttp import ClientSession
 import pytest
 from agent_framework import Agent
 from microsoft_agents.activity import Activity, Attachment, ResourceResponse, RoleTypes
-from microsoft_agents.hosting.core import TurnContext, TurnState
+from microsoft_agents.hosting.core import ChannelServiceAdapter, ConnectorClientBase, TurnContext, TurnState
 from microsoft_agents.hosting.core.authorization import ClaimsIdentity
 from microsoft_agents.hosting.core.channel_adapter import ChannelAdapter
-from microsoft_agents.hosting.core.channel_service_client_factory_base import ChannelServiceClientFactoryBase
 from microsoft_agents.hosting.core.connector.client.connector_client import ConnectorClient
 from microsoft_agents.hosting.core.storage import MemoryStorage
 
@@ -24,17 +23,21 @@ import teams_widget as widgets
 
 
 async def turn(conversation="conversation", *, channel="emulator", mode="normal", text="Chart please",
-               storage=None, role=None, channel_data=None):
+               storage=None, role=None, channel_data=None, anonymous=False):
     sent = []
 
     async def send(context, activities):
+        # Like ChannelServiceAdapter, expectReplies buffers instead of sending.
+        if context.activity.delivery_mode == "expectReplies":
+            context.buffered_reply_activities.extend(activities)
+            return [ResourceResponse() for _ in activities]
         sent.extend(activities)
         return [ResourceResponse(id=f"response-{len(sent)}") for _ in activities]
 
-    adapter = Mock(spec=ChannelAdapter)
+    adapter = Mock(spec=ChannelServiceAdapter)
     adapter.send_activities = AsyncMock(side_effect=send)
-    identity = ClaimsIdentity(
-        {"ver": "1.0", "aud": "recipient-app", "appid": "calling-app"}, True, "JWT"
+    identity = ClaimsIdentity({}, "Anonymous") if anonymous else ClaimsIdentity(
+        {"ver": "1.0", "aud": "recipient-app", "appid": "calling-app"}, "JWT"
     )
     context = TurnContext(adapter, Activity(
         type="message", id=f"input-{text}", text=text, channel_id=channel,
@@ -51,13 +54,21 @@ async def turn(conversation="conversation", *, channel="emulator", mode="normal"
     response.status = 201
     response.text.return_value = '{"id":"thread-response"}'
     client.client.post.return_value.__aenter__.return_value = response
-    factory = Mock(spec=ChannelServiceClientFactoryBase)
-    factory.create_connector_client = AsyncMock(return_value=client)
-    context.turn_state[ChannelAdapter.CHANNEL_SERVICE_FACTORY_KEY] = factory
+
+    async def continue_conversation(claims, continuation, callback, audience=None):
+        # Mirrors the SDK proactive turn: fresh services, closed after the callback.
+        proactive_context = TurnContext(adapter, continuation, claims)
+        proactive_context.services.set(ConnectorClientBase, client)
+        try:
+            await callback(proactive_context)
+        finally:
+            await client.close()
+
+    adapter.continue_conversation_with_claims = AsyncMock(side_effect=continue_conversation)
     context.turn_state[ChannelAdapter.OAUTH_SCOPE_KEY] = "app://calling-app"
     state = TurnState()
     await state.load(context, storage if storage is not None else MemoryStorage())
-    return context, state, sent, factory, client
+    return context, state, sent, adapter.continue_conversation_with_claims, client
 
 
 def add_chart():
@@ -234,7 +245,8 @@ async def test_widget_invokes_are_scoped_and_invalidated(monkeypatch, change):
         elif change == "thread":
             context.activity.channel_data = thread_data("B")
         elif change == "anonymous":
-            context.identity.is_authenticated = False
+            context.identity.claims.clear()
+            context.identity.authentication_type = "Anonymous"
         elif change == "clear":
             context.activity.text = "/clear"
             await turns.handle(context, state)
@@ -347,8 +359,8 @@ async def test_widget_uploaded_chart_loads_but_never_drills_into_mock_sales(monk
         await turns.close()
 
 
-async def test_widget_reloads_and_drills_after_restart_from_persisted_state(monkeypatch, tmp_path):
-    from activity_bridge import DurableStorage, WIDGETS_KEY
+async def test_widget_reloads_and_drills_after_restart_from_persisted_state(monkeypatch):
+    from activity_bridge import WIDGETS_KEY
     from agent import ChartOutputMiddleware
     from chart_service import ChartService
     from test_protocols import bundle
@@ -364,9 +376,10 @@ async def test_widget_reloads_and_drills_after_restart_from_persisted_state(monk
         await middleware.process(context, AsyncMock(side_effect=AssertionError("No model call")))
         return SimpleNamespace(text=context.result.text)
 
-    path = tmp_path / "state.json"
+    # Stands in for the durable store the Activity host provides (FoundryStorage when hosted).
+    storage = MemoryStorage()
     context, state, sent, *_ = await turn(
-        channel="msteams", role=RoleTypes.agentic_identity, storage=DurableStorage(path),
+        channel="msteams", role=RoleTypes.agentic_identity, storage=storage,
     )
     context.activity.value = {"action": "drill", "request": ChartRequest().model_dump()}
     turns = runner(run)
@@ -376,13 +389,13 @@ async def test_widget_reloads_and_drills_after_restart_from_persisted_state(monk
         original = await widget_invoke(turns, context, state, sent, widget)
     finally:
         await turns.close()
-    assert "test.png" not in path.read_text(encoding="utf-8")
+    assert "test.png" not in json.dumps(storage._memory, default=str)
 
     # A resumed session has an empty process cache but the same persisted state.
     turns = runner(run)
     try:
         context, state, sent, *_ = await turn(
-            channel="msteams", role=RoleTypes.agentic_identity, storage=DurableStorage(path),
+            channel="msteams", role=RoleTypes.agentic_identity, storage=storage,
         )
         context.activity.from_property = None
         context.activity.service_url = "https://pilot.example.invalid/emea/"
@@ -396,7 +409,7 @@ async def test_widget_reloads_and_drills_after_restart_from_persisted_state(monk
         assert len(history) == 4 and "Europe countries" in history[-1]["text"]
 
         context, state, sent, *_ = await turn(
-            channel="msteams", role=RoleTypes.agentic_identity, storage=DurableStorage(path),
+            channel="msteams", role=RoleTypes.agentic_identity, storage=storage,
         )
         reloaded = await widget_invoke(turns, context, state, sent, widget)
         assert reloaded["structuredContent"]["chart"]["request"] == request.model_dump()
@@ -406,7 +419,7 @@ async def test_widget_reloads_and_drills_after_restart_from_persisted_state(monk
         turns_after_drill = runner(run)
         try:
             context, state, sent, *_ = await turn(
-                channel="msteams", role=RoleTypes.agentic_identity, storage=DurableStorage(path),
+                channel="msteams", role=RoleTypes.agentic_identity, storage=storage,
             )
             back = await widget_invoke(turns_after_drill, context, state, sent, widget, "back_chart")
             assert not back["isError"]
@@ -414,17 +427,17 @@ async def test_widget_reloads_and_drills_after_restart_from_persisted_state(monk
         finally:
             await turns_after_drill.close()
         context, state, sent, *_ = await turn(
-            channel="msteams", role=RoleTypes.agentic_identity, storage=DurableStorage(path),
+            channel="msteams", role=RoleTypes.agentic_identity, storage=storage,
         )
         assert (await widget_invoke(turns, context, state, sent, widget))["structuredContent"]["depth"] == 0
 
         context, state, sent, *_ = await turn(
-            channel="msteams", role=RoleTypes.agentic_identity, text="/clear", storage=DurableStorage(path),
+            channel="msteams", role=RoleTypes.agentic_identity, text="/clear", storage=storage,
         )
         await turns.handle(context, state)
         assert state.conversation.get_value(WIDGETS_KEY) == []
         context, state, sent, *_ = await turn(
-            channel="msteams", role=RoleTypes.agentic_identity, storage=DurableStorage(path),
+            channel="msteams", role=RoleTypes.agentic_identity, storage=storage,
         )
         cleared = await widget_invoke(turns, context, state, sent, widget)
         assert cleared["isError"] and "cleared" in cleared["content"][0]["text"]
@@ -481,7 +494,8 @@ async def test_real_sdk_stream_delivers_content_before_final_with_all_cards(chan
     assert [a.type for a in sent] == ["typing", "typing", "typing", "message"]
     infos = [next(e for e in a.entities if e.type == "streaminfo") for a in sent]
     assert [e.stream_type for e in infos] == ["informative", "informative", "streaming", "final"]
-    assert [e.stream_sequence for e in infos] == [1, 2, 3, 4]
+    # Agents SDK 1.11 sends the final message without a stream sequence.
+    assert [e.stream_sequence for e in infos] == [1, 2, 3, None]
     stream_id = infos[0].stream_id or "response-1"
     assert all(e.stream_id == stream_id for e in infos[1:])
     assert sent[-2].text == sent[-1].text
@@ -549,7 +563,7 @@ def thread_data(root="root/1", *, channel=False):
 @pytest.mark.parametrize("role", [None, RoleTypes.agentic_identity])
 @pytest.mark.parametrize("conversation_type", ["personal", "groupChat", "channel"])
 async def test_threaded_delivery_routes_stream_cards_widgets_and_handoff(detached, role, conversation_type):
-    context, _, sent, factory, client = await turn(
+    context, _, sent, proactive, client = await turn(
         channel="msteams", role=role, channel_data=thread_data(channel=conversation_type == "channel"),
     )
     context.activity.conversation.conversation_type = conversation_type
@@ -580,8 +594,8 @@ async def test_threaded_delivery_routes_stream_cards_widgets_and_handoff(detache
     assert any(body.get("attachments") for body in bodies) or (
         not detached and role is None and finals[-1].attachments == [card]
     )
-    assert all(call.args[2] == context.activity.service_url
-               for call in factory.create_connector_client.await_args_list)
+    assert all(call.args[1].service_url == context.activity.service_url
+               for call in proactive.await_args_list)
 
 
 @pytest.mark.parametrize("failure", ["network", "http"])
@@ -608,12 +622,12 @@ async def test_thread_route_failure_never_falls_back_to_main_chat(failure):
     {"chat": {"id": "chat"}, "replyChain": {"id": None}},
 ])
 async def test_missing_thread_metadata_keeps_existing_delivery(data):
-    context, _, sent, factory, _ = await turn(
+    context, _, sent, proactive, _ = await turn(
         channel="msteams", role=RoleTypes.agentic_identity, channel_data=data,
     )
     await ActivityDelivery(context).finish("Summary", [])
     assert sent[-1].text == "Summary"
-    factory.create_connector_client.assert_not_awaited()
+    proactive.assert_not_awaited()
 
 
 async def test_thread_histories_and_clear_are_isolated(monkeypatch):
@@ -657,21 +671,17 @@ async def test_thread_histories_and_clear_are_isolated(monkeypatch):
         await turns.close()
 
 
-@pytest.mark.parametrize("anonymous", [False, True])
-async def test_push_uses_fresh_connector_with_original_identity_and_no_reply_to(anonymous):
-    context, _, sent, factory, client = await turn()
-    if anonymous:
-        context.identity.is_authenticated = False
-        context.identity.authentication_type = "Anonymous"
+async def test_push_uses_sdk_proactive_turn_with_original_identity_and_no_reply_to():
+    context, _, sent, proactive, client = await turn()
     sender = ProactiveSender.capture(context)
     assert sender is not None
     activity = Activity(type="message", text="Done")
     await sender.send(activity)
-    factory.create_connector_client.assert_awaited_once_with(
-        context, context.identity, context.activity.service_url, "app://calling-app",
-        context.identity.get_token_scope(), anonymous,
-    )
-    factory.create_user_token_client.assert_not_called()
+    proactive.assert_awaited_once()
+    identity, continuation, _, audience = proactive.await_args.args
+    assert identity is context.identity and audience == "app://calling-app"
+    assert continuation.conversation.id == "conversation"
+    assert continuation.service_url == context.activity.service_url
     client.conversations.send_to_conversation.assert_awaited_once_with("conversation", activity)
     client.close.assert_awaited_once()
     assert activity.conversation.id == "conversation"
@@ -680,17 +690,23 @@ async def test_push_uses_fresh_connector_with_original_identity_and_no_reply_to(
     assert not sent
 
 
+async def test_anonymous_turn_has_no_proactive_sender():
+    # The Agents SDK does not implement anonymous proactive delivery.
+    context, *_ = await turn(anonymous=True)
+    assert ProactiveSender.capture(context) is None
+
+
 async def test_short_turn_does_not_push_and_persists_history():
     async def run(messages):
         add_chart()
         await report_progress("Rendering chart...")
         return SimpleNamespace(text="Summary")
 
-    context, state, sent, factory, _ = await turn()
+    context, state, sent, proactive, _ = await turn()
     turns = runner(run, handoff=0.5)
     await turns.handle(context, state)
     assert sent[-1].text == "Summary" and len(sent[-1].attachments) == 1
-    factory.create_connector_client.assert_not_awaited()
+    proactive.assert_not_awaited()
     assert len(state.conversation.get_value("chart_history")) == 2
     assert CALLER.get() is None and PROGRESS.get() is None
     await turns.close()
@@ -706,7 +722,7 @@ async def test_long_turn_returns_handoff_then_pushes_once_and_saves_after_http_r
         add_chart()
         return SimpleNamespace(text="Final summary")
 
-    context, state, sent, factory, client = await turn(storage=storage)
+    context, state, sent, proactive, client = await turn(storage=storage)
     turns = runner(run)
     try:
         await turns.handle(context, state)
@@ -720,7 +736,7 @@ async def test_long_turn_returns_handoff_then_pushes_once_and_saves_after_http_r
         assert len(sent) == count
         pushed = client.conversations.send_to_conversation.call_args.args[1]
         assert pushed.text == "Final summary" and len(pushed.attachments) == 1
-        assert factory.create_connector_client.await_count == 1
+        assert proactive.await_count == 1
         _, reloaded, *_ = await turn(storage=storage)
         assert len(reloaded.conversation.get_value("chart_history")) == 2
     finally:
@@ -838,8 +854,7 @@ async def test_missing_push_context_stays_attached_without_claiming_handoff():
         await asyncio.sleep(0.04)
         return SimpleNamespace(text="Result")
 
-    context, state, sent, _, client = await turn()
-    del context.turn_state[ChannelAdapter.CHANNEL_SERVICE_FACTORY_KEY]
+    context, state, sent, _, client = await turn(anonymous=True)
     turns = runner(run)
     await turns.handle(context, state)
     assert sent[-1].text == "Result"
@@ -884,14 +899,14 @@ async def test_expect_replies_cannot_detach_into_a_dead_response_buffer():
         add_chart()
         return SimpleNamespace(text="Result")
 
-    context, state, sent, factory, _ = await turn(mode="expectReplies")
+    context, state, sent, proactive, _ = await turn(mode="expectReplies")
     turns = runner(run)
     await turns.handle(context, state)
     assert len(context.buffered_reply_activities) == 1
     assert context.buffered_reply_activities[0].attachments
     assert context.buffered_reply_activities[0].text == "Result"
     assert not sent
-    factory.create_connector_client.assert_not_awaited()
+    proactive.assert_not_awaited()
     await turns.close()
 
 

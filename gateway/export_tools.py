@@ -1,4 +1,4 @@
-"""Refresh the pinned Copilot MCP schema from the actual FastMCP registration."""
+"""Refresh the pinned Copilot MCP schema from the actual MCPServer registration."""
 
 import asyncio
 import json

@@ -2,14 +2,14 @@ import asyncio
 import logging
 from dataclasses import dataclass
 from time import monotonic
-from typing import Protocol, runtime_checkable
 from urllib.parse import quote
 
-from microsoft_agents.activity import Activity, Attachment, Channels, DeliveryModes, ResourceResponse, StreamInfo
-from microsoft_agents.hosting.core import TurnContext
+from microsoft_agents.activity import (
+    Activity, Attachment, Channels, ConversationReference, DeliveryModes, ResourceResponse, StreamInfo,
+)
+from microsoft_agents.hosting.core import ChannelServiceAdapter, ClaimsIdentity, ConnectorClientBase, TurnContext
 from microsoft_agents.hosting.core.app.streaming.streaming_response import StreamingResponse
 from microsoft_agents.hosting.core.channel_adapter import ChannelAdapter
-from microsoft_agents.hosting.core.channel_service_client_factory_base import ChannelServiceClientFactoryBase
 from microsoft_agents.hosting.core.connector.client.connector_client import ConnectorClient
 
 logger = logging.getLogger(__name__)
@@ -18,11 +18,6 @@ HANDOVER_TEXT = (
     "This is taking a little longer. I'll keep working in the background "
     "and send the chart here when it is ready."
 )
-
-
-@runtime_checkable
-class ConnectorFactory(ChannelServiceClientFactoryBase, Protocol):
-    pass
 
 
 @dataclass(frozen=True)
@@ -62,7 +57,7 @@ class StreamContext(TurnContext):
         try:
             if self.thread and self.activity.delivery_mode != DeliveryModes.expect_replies:
                 if self.sender is None:
-                    raise RuntimeError("Thread delivery requires the authenticated connector factory")
+                    raise RuntimeError("Thread delivery requires an authenticated proactive identity")
                 responses = [await self.sender.send(activity) for activity in activities]
                 self.source.responded = True
             else:
@@ -98,64 +93,74 @@ def supports_streaming(context: TurnContext) -> bool:
 
 @dataclass
 class ProactiveSender:
-    context: TurnContext
-    factory: ChannelServiceClientFactoryBase
-    audience: str
+    adapter: ChannelServiceAdapter
+    identity: ClaimsIdentity
+    reference: ConversationReference
+    audience: str | None
+    thread: TeamsThread | None
 
     @classmethod
     def capture(cls, context: TurnContext) -> "ProactiveSender | None":
-        if context.activity.delivery_mode == DeliveryModes.expect_replies:
+        activity = context.activity
+        identity = context.identity
+        # The SDK rejects anonymous proactive delivery, so local anonymous turns stay attached.
+        if (activity.delivery_mode == DeliveryModes.expect_replies or not isinstance(context.adapter, ChannelServiceAdapter)
+                or identity is None or identity.allow_anonymous or not identity.get_incoming_audience()
+                or not activity.service_url or activity.conversation is None or not activity.conversation.id):
             return None
-        factory = context.turn_state.get(ChannelAdapter.CHANNEL_SERVICE_FACTORY_KEY)
         audience = context.turn_state.get(ChannelAdapter.OAUTH_SCOPE_KEY)
-        if (not isinstance(factory, ConnectorFactory) or context.identity is None or not isinstance(audience, str)
-                or not audience or not context.activity.service_url):
-            return None
-        return cls(context, factory, audience)
+        return cls(
+            context.adapter, identity, activity.get_conversation_reference(),
+            audience if isinstance(audience, str) and audience else None, TeamsThread.from_context(context),
+        )
 
     async def send(self, activity: Activity) -> ResourceResponse:
-        identity = self.context.identity
-        if identity is None:
-            raise RuntimeError("Proactive delivery requires the captured inbound identity")
-        reference = self.context.activity.get_conversation_reference()
-        if reference.conversation is None or not reference.conversation.id or not reference.service_url:
-            raise RuntimeError("Proactive delivery requires the captured conversation reference")
-        # The inbound adapter closes its connector when the HTTP turn returns.
-        # Mirror its authenticated factory call, not the unrelated user-token/OAuth continuation path.
-        client = await self.factory.create_connector_client(
-            self.context, identity, reference.service_url, self.audience,
-            identity.get_token_scope(),
-            not identity.is_authenticated and identity.authentication_type == "Anonymous",
-        )
-        try:
+        reference = self.reference
+        result: list[ResourceResponse] = []
+
+        # The inbound connector closes when the HTTP turn returns; the SDK proactive
+        # turn creates fresh authenticated clients and closes them afterwards.
+        async def deliver(context: TurnContext) -> None:
+            client = context.services.get(ConnectorClientBase)
+            if client is None:
+                raise RuntimeError("Proactive delivery requires the Agents SDK connector client")
             activity.apply_conversation_reference(reference)
             activity.id = None
             activity.reply_to_id = None
-            thread = TeamsThread.from_context(self.context)
-            if thread:
+            if self.thread:
                 stream = next((entity for entity in activity.entities or [] if isinstance(entity, StreamInfo)), None)
                 if stream:
                     activity.reply_to_id = reference.activity_id
                 if not stream or not stream.stream_id:
-                    # Agents SDK 1.2 has no reply-chain operation. Reuse its authenticated
-                    # HTTP session so identity and the complete regional service URL stay intact.
-                    if not isinstance(client, ConnectorClient):
-                        raise RuntimeError("Thread delivery requires the Agents SDK HTTP connector")
-                    path = (
-                        f"v3/conversations/{quote(thread.conversation_id, safe='')}"
-                        f"/replyChains/{quote(thread.root_id, safe='')}"
-                    )
-                    async with client.client.post(
-                        path, json=activity.model_dump(by_alias=True, exclude_unset=True, mode="json"),
-                    ) as response:
-                        if response.status >= 300:
-                            logger.error("Activity thread delivery failed: status=%s", response.status)
-                            response.raise_for_status()
-                        body = await response.text()
-                        return ResourceResponse.model_validate_json(body) if body else ResourceResponse()
-            return await client.conversations.send_to_conversation(reference.conversation.id, activity)
-        finally:
-            await client.close()
+                    result.append(await self._reply_chain(client, self.thread, activity))
+                    return
+            result.append(await client.conversations.send_to_conversation(reference.conversation.id, activity))
+
+        await self.adapter.continue_conversation_with_claims(
+            self.identity, reference.get_continuation_activity(), deliver, self.audience,
+        )
+        if not result:
+            raise RuntimeError("Proactive delivery did not run")
+        return result[0] or ResourceResponse()
+
+    @staticmethod
+    async def _reply_chain(client: ConnectorClientBase, thread: TeamsThread, activity: Activity) -> ResourceResponse:
+        # The Agents SDK has no reply-chain operation. Reuse its authenticated
+        # HTTP session so identity and the complete regional service URL stay intact.
+        if not isinstance(client, ConnectorClient):
+            raise RuntimeError("Thread delivery requires the Agents SDK HTTP connector")
+        path = (
+            f"v3/conversations/{quote(thread.conversation_id, safe='')}"
+            f"/replyChains/{quote(thread.root_id, safe='')}"
+        )
+        async with client.client.post(
+            path, json=activity.model_dump(by_alias=True, exclude_unset=True, mode="json"),
+        ) as response:
+            if response.status >= 300:
+                logger.error("Activity thread delivery failed: status=%s", response.status)
+                response.raise_for_status()
+            body = await response.text()
+            return ResourceResponse.model_validate_json(body) if body else ResourceResponse()
 
 
 class ActivityDelivery:

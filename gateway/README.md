@@ -179,7 +179,7 @@ The documented MCP-only deployment excludes the local demo chat.
 - `POST /api/chat`: `{message, previous_response_id?}` → `{text, charts, response_id}`
 - `POST /api/chart`: `{request: ChartRequest}` → `ChartBundle`
 - `GET /health`: gateway liveness, not an upstream readiness probe.
-- `/mcp`: Streamable HTTP, `mcp==1.30.0`, tools `get_chart` and `drill_chart`.
+- `/mcp`: Streamable HTTP, `mcp==2.3.0` (`MCPServer`), tools `get_chart` and `drill_chart`.
 - `ui://charts/app.html`: bundled HTML, `text/html;profile=mcp-app`; tool metadata
   `_meta.ui.resourceUri`, resource-content metadata `_meta.ui.csp` with empty
   `connectDomains` and `resourceDomains`.

@@ -109,8 +109,8 @@ standalone Microsoft 365 Copilot availability.
 - A bounded in-process cache serves at most 32 widgets per conversation slot.
   Each mock-database widget also records its chart data (without image URLs,
   Adaptive Card or SAS credentials) in Activity conversation state. When
-  hosted (`FOUNDRY_HOSTING_ENVIRONMENT` set), that state is mirrored to
-  `$HOME/.charts_activity_state.json` on the session's persistent volume, so
+  hosted (`FOUNDRY_HOSTING_ENVIRONMENT` set), the Activity host's default
+  `FoundryStorage` persists that state in Foundry, so
   **Reload chart** keeps working after the session idles and resumes in a new
   container. Locally, state stays in memory. `/clear` removes the
   conversation's widget records; older widgets beyond 32 are evicted. Charts
