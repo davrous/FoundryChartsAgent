@@ -191,6 +191,12 @@ def parse_table(filename: str, data: bytes) -> Table:
             dialect = csv.excel
         records = csv.reader(StringIO(text, newline=""), dialect=dialect, strict=True)
     elif extension == ".xlsx":
+        if not data.startswith(b"PK\x03\x04"):
+            # Hosts can answer an expired or unauthorized download link with an HTML page.
+            raise FileInputError(
+                "The downloaded .xlsx is not an Excel file (the host may have returned a web page). "
+                "Reattach the file and try again."
+            )
         try:
             with ZipFile(BytesIO(data)) as archive:
                 entries = archive.infolist()

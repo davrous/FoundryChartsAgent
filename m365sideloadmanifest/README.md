@@ -5,14 +5,21 @@ Copilot, not the separate declarative-agent/MCP example in
 [appPackage](../appPackage/). It references the existing deployed bot; no Teams
 tab or extra hosting is added.
 
-Version **1.0.6** updates the description/disclaimer for optional CSV/XLSX
+Version **1.0.6** updated the description/disclaimer for optional CSV/XLSX
 input without changing app/bot identities. `supportsFiles` remains enabled.
 This manifest does not deploy the new runtime or enable Graph access.
-Teams direct file uploads are personal-chat-only; Copilot, channel, and group
-experiences require the host to deliver a supported download link. See the
+Teams delivers file attachments to a bot only in **personal chats**; Microsoft
+365 Copilot custom engine agent chats don't support file attachments. See the
 [file input walkthrough and limits](../README.md#analyze-a-csv-or-excel-file).
 Rebuild and reinstall the package only after deploying the file-aware agent
 and verifying the actual target bot identity and tenant experience.
+
+**Before March 1, 2027:** Teams will require the bot's own app-only token to
+download attachments, and from January 15, 2027 the manifest can declare the
+`File.ReadSelected.User` RSC permission under
+`authorization.permissions.resourceSpecific`. Add it (and bump the version)
+once the schema accepts it. The agent already sends the token; see
+[Teams file handling](../README.md#teams-file-authentication-before-march-2027).
 
 The six natural-language starters are in `bots[].commandLists`, scoped to
 personal, team, group chat and Copilot. Their descriptions contain the complete
@@ -89,13 +96,17 @@ endpoint were verified against `charts-agent` in `proj-dav` (North Central US).
 The same bot ID is used in `bots`, `webApplicationInfo` and
 `copilotAgents.customEngineAgents`.
 
-The [manifest](manifest.json) allows both observed image hosts in `validDomains`:
+The [manifest](manifest.json) lists only the chart artifact host in `validDomains`:
 
-- `msdavrous.blob.core.windows.net`: the original private chart artifact.
-- `us-prod.asyncgw.teams.microsoft.com`: the Microsoft image proxy hostname
-  present in the delivered Copilot card.
+- `msdavrous.blob.core.windows.net`: the private chart artifact host.
 
-Only these exact hostnames are included: no wildcard, scheme, path or SAS query.
+Versions 1.0.5 and 1.0.6 also listed `us-prod.asyncgw.teams.microsoft.com`, the
+Microsoft image proxy hostname observed in delivered Copilot cards (see the
+diagnostic below). Version 1.0.7 intentionally removes it. If image cards stop
+rendering in Copilot for your tenant, check `ImageProxyUrlFetched` in the client
+diagnostics and add the **exact** proxy hostname it reports, then republish.
+
+Only exact hostnames are included: no wildcard, scheme, path or SAS query.
 Keep the artifact hostname aligned with your storage account. Other tenants
 or regions may use a different proxy hostname; inspect their delivered card
 and diagnostics instead of broadly allowing all Microsoft domains.

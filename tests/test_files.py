@@ -52,8 +52,9 @@ def excel(rows):
     return output.getvalue()
 
 
-def test_sample_totals_and_anomaly():
-    table = parse_table(SAMPLE.name, SAMPLE.read_bytes())
+@pytest.mark.parametrize("sample", [SAMPLE, SAMPLE.with_suffix(".xlsx")], ids=["csv", "xlsx"])
+def test_sample_totals_and_anomaly(sample):
+    table = parse_table(sample.name, sample.read_bytes())
     rows, summary = table.query(FileQuery(metric="revenue", group_by="region"))
     assert {row.x: row.y for row in rows} == {
         "Americas": 1_816_000, "Asia Pacific": 1_425_000, "Europe": 1_535_000,
@@ -188,8 +189,10 @@ def test_excel_zip_bomb_and_legacy_files():
         archive.writestr("large.xml", b"0" * 10_000_001)
     with pytest.raises(FileInputError, match="expanded-data"):
         parse_table("data.xlsx", stream.getvalue())
+    with pytest.raises(FileInputError, match="not an Excel file"):
+        parse_table("bad.xlsx", b"<html>Sign in</html>")
     with pytest.raises(FileInputError, match="readable Excel"):
-        parse_table("bad.xlsx", b"not an Excel file")
+        parse_table("bad.xlsx", b"PK\x03\x04 truncated")
     for name in ("data.xls", "data.xlsm", "../data.csv"):
         with pytest.raises(FileInputError):
             parse_table(name, CSV)
@@ -265,6 +268,48 @@ async def test_teams_file_with_html_copy_of_message_is_accepted_and_logged_safel
     assert await activity_file([attachments[1]]) is None
     with pytest.raises(FileInputError, match="exactly one"):
         await activity_file([attachments[0], attachments[0], attachments[1]])
+
+
+@pytest.mark.parametrize("token_status, expected", [(200, ["bearer"]), (401, ["bearer", "tempauth"])])
+async def test_hosted_teams_file_download_sends_bot_token_and_falls_back_to_tempauth(
+    monkeypatch, token_status, expected,
+):
+    import file_inputs
+
+    monkeypatch.setenv("FOUNDRY_HOSTING_ENVIRONMENT", "1")
+    scopes = []
+
+    async def token(host):
+        scopes.append(f"https://{host}/.default")
+        return "BOT-TOKEN"
+
+    monkeypatch.setattr(file_inputs, "teams_file_token", token)
+    url = "https://contoso-my.sharepoint.com/_layouts/15/download.aspx?UniqueId=1&TempAuth=SECRET"
+    seen = []
+    real_client = httpx.AsyncClient
+
+    def handler(request):
+        seen.append("bearer" if request.headers.get("authorization") == "Bearer BOT-TOKEN" else "tempauth")
+        return httpx.Response(token_status if len(seen) == 1 else 200, content=CSV)
+
+    with patch("file_inputs.httpx.AsyncClient", side_effect=lambda **kw: real_client(
+        transport=httpx.MockTransport(handler), **kw,
+    )):
+        assert await download_file(url, teams_file=True) == CSV
+        assert await download_file("https://tenant.sharepoint.com/file.csv?sig=x") == CSV
+    assert scopes == ["https://contoso-my.sharepoint.com/.default"]
+    assert seen == [*expected, "tempauth"]
+
+
+async def test_teams_file_without_token_or_tempauth_fails_before_downloading(monkeypatch):
+    import file_inputs
+
+    async def no_token(host):
+        return None
+
+    monkeypatch.setattr(file_inputs, "teams_file_token", no_token)
+    with pytest.raises(FileInputError, match="file token"):
+        await download_file("https://contoso-my.sharepoint.com/download.aspx?UniqueId=1", teams_file=True)
 
 
 def test_activity_shape_describes_html_and_channel_data_without_values():
@@ -365,6 +410,16 @@ async def test_bad_ingress_uses_safe_actionable_errors():
         assert response.status_code == 422
         assert "unique" in response.json()["error"]
         assert "private-cell" not in response.text
+
+
+async def test_attachment_download_urls_with_tokens_are_not_logged(caplog):
+    import main  # noqa: F401  (configures third-party loggers)
+
+    caplog.set_level("INFO")
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, content=CSV))
+    async with httpx.AsyncClient(transport=transport) as client:
+        await client.get("https://contoso.sharepoint.com/download.aspx?tempauth=SECRET-TEMPAUTH")
+    assert "SECRET-TEMPAUTH" not in caplog.text
 
 
 async def test_ingress_logs_request_shape_without_content_or_credentials(caplog):

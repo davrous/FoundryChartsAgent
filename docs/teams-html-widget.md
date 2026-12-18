@@ -143,7 +143,8 @@ Before calling a rollout complete, request a fresh chart in the real target:
 1. Check automatic chart loading, readable axes/legend, and hover values.
 2. Filter categories and series, reset, and download an SVG.
 3. Drill Europe into countries and follow up in chat about that selection.
-4. Test supported full screen, narrow layouts, theme changes, and reload.
+4. Test supported full screen, narrow layouts, theme changes, and reload, in
+   Teams desktop or web and in Teams mobile.
 5. Test `/clear` and verify the old widget reports that it is unavailable.
 6. Set `TEAMS_CHART_EXPERIENCE=adaptive_card`, restart/redeploy as appropriate,
    and confirm native cards, image fallbacks and card drill actions still work.

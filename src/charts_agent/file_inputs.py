@@ -1,16 +1,20 @@
 """Transport adapters for file parts; never forward spreadsheet bytes to the model."""
 
 import asyncio
+import logging
+import os
 import re
 from collections import Counter
 from pathlib import PurePosixPath
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 import httpx
 from pydantic import ValidationError
 
 from contracts import FileInput
 from tabular import FileInputError, MAX_FILE_BYTES, Table, decode_file, parse_table
+
+logger = logging.getLogger(__name__)
 
 FILE_NOTICE = (
     "An uploaded table is available for this request. Use get_file_schema, analyze_file, and "
@@ -70,7 +74,30 @@ def describe_payload(payload: object) -> dict:
     return {"paths": paths, "content_parts": parts, "url_like_values": strings}
 
 
-async def download_file(url: str) -> bytes:
+def has_tempauth(url: str) -> bool:
+    return any(key.lower() == "tempauth" for key, _ in parse_qsl(urlsplit(url).query, keep_blank_values=True))
+
+
+async def teams_file_token(host: str) -> str | None:
+    """App-only token for a Teams file URL host, acquired with the bot's own identity.
+
+    Teams requires it from March 1, 2027 (client secrets are rejected). In a Foundry-hosted
+    agent the runtime managed identity *is* the bot's app ID, so only hosted runs request it;
+    a local developer credential would be the wrong identity.
+    """
+    if not os.getenv("FOUNDRY_HOSTING_ENVIRONMENT"):
+        return None
+    try:
+        from azure.identity.aio import DefaultAzureCredential
+
+        async with DefaultAzureCredential() as credential:
+            return (await credential.get_token(f"https://{host}/.default")).token
+    except Exception as error:
+        logger.warning("Teams file token unavailable (%s)", type(error).__name__)
+        return None
+
+
+async def download_file(url: str, *, teams_file: bool = False) -> bytes:
     try:
         parts = urlsplit(url)
         port = parts.port
@@ -85,22 +112,41 @@ async def download_file(url: str) -> bytes:
             "File links must be HTTPS SharePoint, OneDrive, or Azure Blob download links. "
             "For other sources, attach the file as inline base64 file_data."
         )
+    token = await teams_file_token(parts.hostname) if teams_file else None
+    tempauth = has_tempauth(url)
+    if teams_file and token is None and not tempauth:
+        raise FileInputError(
+            "Teams requires the agent's file token to download this attachment, and it could not be acquired."
+        )
+    attempts = [{"Authorization": f"Bearer {token}"}] if token else []
+    # Until March 1, 2027 Teams URLs also carry tempauth; keep it as a fallback for a rejected token.
+    if tempauth or not teams_file:
+        attempts.append({})
     try:
         async with httpx.AsyncClient(timeout=15, follow_redirects=False, trust_env=False) as client:
-            async with client.stream("GET", url) as response:
-                if response.status_code != 200:
-                    raise FileInputError(
-                        "The attachment download failed. Reattach a file with a current direct download link; "
-                        "the agent does not acquire delegated Graph/SharePoint access."
-                    )
-                data = bytearray()
-                async for chunk in response.aiter_bytes():
-                    data.extend(chunk)
-                    if len(data) > MAX_FILE_BYTES:
-                        raise FileInputError("The attachment exceeds the 1,000,000-byte limit.")
+            for index, headers in enumerate(attempts):
+                async with client.stream("GET", url, headers=headers) as response:
+                    if teams_file:
+                        logger.info(
+                            "Teams file download: auth=%s status=%s",
+                            "bearer" if headers else "tempauth", response.status_code,
+                        )
+                    if response.status_code in {401, 403} and index + 1 < len(attempts):
+                        continue
+                    if response.status_code != 200:
+                        raise FileInputError(
+                            "The attachment download failed. Reattach a file with a current direct download link; "
+                            "the agent does not acquire delegated Graph/SharePoint access."
+                        )
+                    data = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        data.extend(chunk)
+                        if len(data) > MAX_FILE_BYTES:
+                            raise FileInputError("The attachment exceeds the 1,000,000-byte limit.")
+                    return bytes(data)
     except httpx.HTTPError as exc:
         raise FileInputError("The attachment could not be downloaded. Reattach it and try again.") from exc
-    return bytes(data)
+    raise FileInputError("The attachment download failed. Reattach it and try again.")
 
 
 async def responses_file(payload: dict) -> Table | None:
@@ -244,5 +290,5 @@ async def activity_file(attachments: list) -> Table | None:
             raise FileInputError("The attachment filename or encoded size is invalid.") from exc
         data = decode_file(upload)
     else:
-        data = await download_file(url)
+        data = await download_file(url, teams_file=attachment.content_type == TEAMS_FILE)
     return await asyncio.to_thread(parse_table, filename, data)

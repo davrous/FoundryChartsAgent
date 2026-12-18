@@ -28,6 +28,13 @@ logger = logging.getLogger(__name__)
 ERROR_TEXT = "The chart request failed. Check the agent logs and try again."
 TIMEOUT_TEXT = "The chart request timed out. Please narrow the question and try again."
 EXPIRED_TEXT = "This chart expired or was cleared. Request a new chart."
+WELCOME_TEXT = (
+    "Hi! I turn questions about a **fictional 2025 sales database** into charts you can explore. "
+    "Try *Show 2025 revenue by region as a bar chart*, then drill into a region. "
+    "In a personal chat you can also attach one CSV or XLSX table. Send **/clear** to start over."
+)
+# Teams offers /foundry_new_preview to reset Foundry conversations; native Activity agents must implement it.
+RESET_COMMANDS = {"/clear", "/foundry_new_preview"}
 WIDGETS_KEY = "chart_widgets"
 MAX_TRAIL = 8
 
@@ -154,7 +161,7 @@ class ActivityTurns:
         delivery = ActivityDelivery(context)
         slot = self._conversation(context)
         prompt = context.activity.text or ""
-        if prompt.strip().lower() == "/clear":
+        if prompt.strip().lower() in RESET_COMMANDS:
             slot.generation += 1
             slot.history = []
             slot.table = None
@@ -297,7 +304,10 @@ class ActivityTurns:
             if not delivery.finished:
                 await delivery.finish(str(error), [])
         except FileInputError as error:
-            logger.warning("Activity file input rejected: %s", error)
+            logger.warning(
+                "Activity file input rejected: %s (cause=%s)",
+                error, type(error.__cause__).__name__ if error.__cause__ else "none",
+            )
             if not delivery.finished:
                 await delivery.finish(str(error), [])
         except TimeoutError:
@@ -415,6 +425,19 @@ class ActivityTurns:
             body = widgets.tool_response(error="The chart could not be loaded. Please retry or request a new chart.")
         await context.send_activity(Activity(type="invokeResponse", value={"status": 200, "body": body}))
 
+    async def welcome(self, context: TurnContext, state: TurnState) -> None:
+        activity = context.activity
+        bot_id = activity.recipient.id if activity.recipient else None
+        conversation_type = activity.conversation.conversation_type if activity.conversation else None
+        # Greet once when the agent itself joins a 1:1 chat; group chats, channels and
+        # Copilot (which shows conversation starters instead) stay quiet.
+        if (
+            not bot_id or not any(member.id == bot_id for member in activity.members_added or [])
+            or conversation_type not in {None, "personal"} or widgets.sub_channel(context) == "copilot"
+        ):
+            return
+        await context.send_activity(Activity(type="message", text=WELCOME_TEXT, text_format="markdown"))
+
     def _completed(self, task: asyncio.Task[None], slot: Conversation) -> None:
         self.tasks.discard(task)
         slot.tasks.discard(task)
@@ -442,6 +465,7 @@ def build_host(agent: Agent) -> ChartAgentHost:
     host = ChartAgentHost(agent)
     host.activity_turns = ActivityTurns(agent, ActivityOptions.from_env())
     host.agent_app.activity("message")(host.activity_turns.handle)
+    host.agent_app.conversation_update("membersAdded")(host.activity_turns.welcome)
     host.agent_app.add_route(
         lambda context: context.activity.type == "invoke" and context.activity.name == widgets.INVOKE_NAME,
         host.activity_turns.handle_widget, is_invoke=True,

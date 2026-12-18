@@ -25,6 +25,9 @@ from tabular import FileInputError, MAX_FILE_BODY_BYTES  # noqa: E402
 from progress import progress_delay_seconds  # noqa: E402
 
 INPUT_LOG = logging.getLogger("charts_agent.input")
+# httpx logs full request URLs at INFO, including pre-authenticated attachment tokens (tempauth, SAS).
+for _name in ("httpx", "httpcore"):
+    logging.getLogger(_name).setLevel(logging.WARNING)
 SAFE_HEADERS = {b"content-type", b"user-agent", b"x-request-id", b"x-ms-client-request-id"}
 
 

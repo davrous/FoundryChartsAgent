@@ -1,8 +1,11 @@
 # Foundry Charts Agent
 
-Build a **Python Microsoft Foundry hosted agent** that turns natural-language
-questions into charts, lets users explore the underlying data, and delivers
-the right experience for each client.
+A reference **Python Microsoft Foundry hosted agent** that shows how to expose a
+Foundry agent to **Microsoft Teams** and **Microsoft 365 Copilot** with the
+Activity Protocol. It turns natural-language questions into charts and delivers
+the right experience to each client: an interactive HTML Widget in Teams, a
+native Adaptive Card chart in Copilot, a static image through the Responses API,
+and an interactive SVG in a web chat or an MCP App.
 
 ## Watch the demo: Foundry + M365: Beyond Static Charts
 
@@ -13,15 +16,25 @@ integration. **Click the thumbnail below to watch on YouTube.**
 
 [![Watch Foundry + M365: Beyond Static Charts on YouTube](https://img.youtube.com/vi/i0YYFLNNSTM/hqdefault.jpg)](https://youtu.be/i0YYFLNNSTM)
 
-The sample queries a fictional sales database through a mock HTTP API, or
-analyzes an explicitly attached CSV/Excel table. Users
-can ask for an overview, compare metrics, and drill from regions into countries
-or from categories into products. A shared chart result becomes a static image,
-a native Adaptive Card, or an interactive SVG widget depending on the caller.
+## What this sample answers
 
-This is also a pattern for **other dynamic content**: keep data retrieval and
-business logic in the agent, then adapt presentation to each protocol and host.
-There is no Teams tab.
+Each question has its own section, with the code that implements it.
+
+| Question | Short answer | Code |
+|---|---|---|
+| [Why and how should I implement the Activity Protocol?](#why-and-how-to-implement-the-activity-protocol) | With native Activity, your code receives card actions, widget calls, conversation events, files and thread metadata, and controls streaming and delivery. Foundry's Responses channel translation only exchanges messages. | [activity_bridge.py](src/charts_agent/activity_bridge.py), [activity_delivery.py](src/charts_agent/activity_delivery.py) |
+| [How do I handle attachments?](#handle-attachments) | Read the Teams file attachment, download it with the bot's identity, parse it into a bounded table and give the model deterministic tools, never the raw file. | [file_inputs.py](src/charts_agent/file_inputs.py), [tabular.py](src/charts_agent/tabular.py) |
+| [How do I handle Teams threads?](#handle-teams-threads) | Read `channelData.replyChain.id`, reply through the `/replyChains` route, and keep history per thread. | [activity_delivery.py](src/charts_agent/activity_delivery.py) (`TeamsThread`) |
+| [How do I send Teams HTML Widgets?](#send-teams-html-widgets) | Send an `extendedmarkdown` message with an `html-widget` block, then answer the widget's `htmlwidget/calltool` invokes. | [teams_widget.py](src/charts_agent/teams_widget.py), [teams-widget.js](web/src/teams-widget.js) |
+| [How do I adapt the answer to Teams or Copilot?](#adapt-the-response-to-the-calling-client) | Build one typed result, then let a per-request caller context choose its representation: widget, Adaptive Card, image or interactive payload. | [agent.py](src/charts_agent/agent.py) (`Caller`), [teams_widget.py](src/charts_agent/teams_widget.py) (`enabled`) |
+| [How do I debug it in Teams and Copilot?](#debug-in-teams-and-copilot) | Agents Playground locally, then Azure Bot **Test in Web Chat**, then Foundry traces and logs. | [Debugging guide](docs/debugging-teams-copilot.md) |
+
+The agent queries a fictional sales database through a mock HTTP API, or
+analyzes a CSV/Excel table the user attaches. Users can ask for an overview,
+compare metrics, and drill from regions into countries or from categories into
+products. The same pattern applies to **other dynamic content**: keep data
+retrieval and business logic in the agent, and adapt only the presentation to
+each protocol and host. There is no Teams tab.
 
 ## What you can build
 
@@ -45,8 +58,13 @@ HTML Widgets require public static assets and preview support; see the
 [Teams HTML Widget guide](docs/teams-html-widget.md).
 
 **In this guide:** [Experiences](#experiences) · [Architecture](#architecture) ·
-[Run locally](#configure-and-run-locally) · [Deploy](#deploy-to-production) ·
-[Extend the sample](#technical-guide-and-customization) · [References](#references)
+[Activity Protocol](#why-and-how-to-implement-the-activity-protocol) ·
+[Attachments](#handle-attachments) · [Threads](#handle-teams-threads) ·
+[HTML Widgets](#send-teams-html-widgets) ·
+[Channel adaptation](#adapt-the-response-to-the-calling-client) ·
+[Debugging](#debug-in-teams-and-copilot) · [Run locally](#configure-and-run-locally) ·
+[Deploy](#deploy-to-production) · [Extend the sample](#technical-guide-and-customization) ·
+[References](#references)
 
 ## Experiences
 
@@ -57,10 +75,11 @@ deployment.
 
 ### Interactive HTML Widgets in Teams
 
-Teams now defaults to the full shared interactive renderer, with hover details,
+Teams defaults to the full shared interactive renderer, with hover details,
 category/series filters, SVG download and drill-down, plus reload and supported
 full screen. Set `TEAMS_WIDGET_ASSET_BASE_URL` to the published widget asset
-directory. See [configuration, hosting and verification](docs/teams-html-widget.md).
+directory. See [how it works](#send-teams-html-widgets) and the
+[configuration, hosting and verification guide](docs/teams-html-widget.md).
 The existing MCP Apps and declarative-agent integrations are unchanged.
 
 ### Native charts in Teams and Microsoft 365 (Adaptive Card mode)
@@ -138,9 +157,258 @@ connects tool results and subsequent drill-down calls to that resource.
 depend on the MCP client. See the [Copilot integration](#copilot-integration)
 section for the Microsoft 365 deployment path.*
 
+## Architecture
+
+The Python agent uses **Microsoft Agent Framework** and `FoundryChatClient`.
+A combined `ResponsesHostServer` / `ActivityAgentServerHost` serves the two
+hosted protocols. Both paths share data access, validation, rendering and
+artifact storage.
+
+```text
+Responses clients -----------------------------+
+                                               |
+Teams / M365 Copilot -- Activity / Azure Bot ---+--> Foundry hosted agent
+                                               |      |
+Custom web chat ---+                           |      +-- Caller context + tools
+                   +--> Web / MCP gateway -----+      |
+MCP Apps host -----+    (Responses upstream)           v
+                                                 ChartRequest
+                                                      |
+                                               HTTP data API
+                                            (mock seeded SQLite)
+                                                      |
+                                                 ChartRow[]
+                                                      |
+                                    +-----------------+-----------------+
+                                    |                                   |
+                             Vega-Lite spec                      Native card mapper
+                             + static PNG/SVG                    or image fallback
+                                    |                                   |
+                                    +-----------------+-----------------+
+                                                      |
+                              ChartBundle (request, rows, spec, URLs, card)
+                                                      |
+                                         Protocol-specific formatting
+                                          /                        \
+                            Responses: image links           Activity: card
+                            or interactive payload
+                                      |
+                             Web / MCP client renders SVG
+                             (interactive payload only)
+```
+
+1. **Understand the request.** The agent discovers the data schema and
+   produces a validated `ChartRequest`, rather than executable plotting code
+   or model-generated SQL.
+2. **Query the data.** The chart service calls an HTTP API for aggregate rows.
+   The sample API owns a deterministic SQLite dataset.
+3. **Build a shared result.** `ChartBundle` contains the request, rows, summary,
+   Vega-Lite specification, image URLs and Adaptive Card representation.
+4. **Adapt delivery.** Responses defaults to static links; the gateway requests
+   interactive output for web and MCP clients; Activity sends an HTML Widget in
+   Teams and an Adaptive Card in Copilot and other channels. See
+   [Adapt the response to the calling client](#adapt-the-response-to-the-calling-client).
+
+The native card mapper consumes the same request and rows as Vega-Lite; it
+does not attempt to embed SVG or Vega inside an Adaptive Card.
+
+For local development, `httpx` uses an ASGI transport to call the mock API
+in-process. This preserves the HTTP boundary without requiring a third
+service. Set `MOCK_API_URL` to use a separately hosted API.
+
+The gateway has two upstream modes: **local**, forwarding to the development
+agent, and **foundry**, invoking a deployed hosted agent with an
+`agent_reference`. The same frontend works with either.
+
+## Why and how to implement the Activity Protocol
+
+Teams and Microsoft 365 Copilot talk to agents with the
+[Activity Protocol](https://learn.microsoft.com/microsoft-365/agents-sdk/activity-protocol):
+messages, card actions, invokes and conversation events exchanged through an
+Azure Bot registration. A Foundry hosted agent can receive that traffic in
+[two ways](https://learn.microsoft.com/azure/foundry/agents/concepts/native-activity-adapter):
+
+| Path | What your container handles | Good fit |
+|---|---|---|
+| Responses with Foundry channel translation | Foundry converts each channel message into a Responses request, and your reply back into a message. | A conversational agent that answers with text. |
+| **Native Activity** (this sample) | Every activity reaches your [Microsoft 365 Agents SDK](https://learn.microsoft.com/microsoft-365/agents-sdk/) handlers: messages, card actions, invokes and conversation events. | Interactive cards, widgets, files, threads and custom delivery. |
+
+Publishing a Responses agent to Teams doesn't turn it into a native Activity
+agent. A chart is more than text, and every feature below needs a native handler:
+
+| Need | Activity feature | Where |
+|---|---|---|
+| Drill into a region from a card | `Action.Submit` arrives as a `message` with a `value` and no text. It's routed without calling the model. Python has no Adaptive Card routing helpers yet, so the handler checks `value.action`. | `ActivityTurns.handle` |
+| Load and drill an HTML Widget | `invoke` activities named `htmlwidget/calltool`, answered with an `invokeResponse` | `ActivityTurns.handle_widget` |
+| Welcome the user | `conversationUpdate` with `membersAdded` | `ActivityTurns.welcome` |
+| Show progress while tools run | SDK `StreamingResponse`: informative updates, then text, then the final message with attachments | `ActivityDelivery` |
+| Choose the chart format for each client | `channelId` and its sub-channel (`msteams:COPILOT`) | `teams_widget.enabled` |
+| Reply in the right Teams thread | `channelData.replyChain` and the `/replyChains` route | `TeamsThread`, `ProactiveSender` |
+| Read an attached spreadsheet | Teams file attachments | `file_inputs.activity_file` |
+| Finish long work after the HTTP turn | A proactive message through `continue_conversation_with_claims` | `ProactiveSender` |
+
+The Responses protocol stays useful: the same container serves it to the Foundry
+playground, the API, the custom web chat and the MCP gateway.
+
+### How it's wired
+
+[azure.yaml](azure.yaml) declares both protocols for the `charts-agent` service:
+
+```yaml
+protocols:
+  - protocol: responses
+    version: 2.0.0
+  - protocol: activity
+    version: 2.0.0
+```
+
+One process serves both. [activity_bridge.py](src/charts_agent/activity_bridge.py)
+composes the two Foundry hosts and registers the handlers on the Agents SDK's
+`AgentApplication`:
+
+```python
+class ChartAgentHost(ResponsesHostServer, ActivityAgentServerHost):
+    """Responses and Activity protocols composed with cooperative multiple inheritance."""
+
+def build_host(agent: Agent) -> ChartAgentHost:
+    host = ChartAgentHost(agent)
+    host.activity_turns = ActivityTurns(agent, ActivityOptions.from_env())
+    host.agent_app.activity("message")(host.activity_turns.handle)
+    host.agent_app.conversation_update("membersAdded")(host.activity_turns.welcome)
+    host.agent_app.add_route(
+        lambda context: context.activity.type == "invoke" and context.activity.name == widgets.INVOKE_NAME,
+        host.activity_turns.handle_widget, is_invoke=True,
+    )
+```
+
+A Teams or Copilot message then travels:
+
+```text
+Teams / Copilot -> Azure Bot -> Foundry .../agents/<agent>/endpoint/protocols/activityProtocol
+                -> container POST /activity/messages -> AgentApplication handlers
+                -> replies through the connector (activity.serviceUrl)
+```
+
+- **Bot registration.** For an agent that declares `activity`, `azd deploy`
+  creates or reuses an **Azure Bot**. Its Microsoft App ID is the agent's runtime
+  identity (`instance_identity.client_id`): the same ID authenticates replies,
+  is the `botId` in the Teams [app manifest](m365sideloadmanifest/manifest.json),
+  and downloads Teams files. Deployment also generates
+  `src/charts_agent/TEAMS_APP_SETUP.md` for packaging and sideloading.
+- **Routes.** The container route is `POST /activity/messages`;
+  `azure-ai-agentserver-activity` 1.0 removed `/api/messages`. The Azure Bot points
+  at Foundry's public endpoint, never at the container.
+- **What the adapter does for you.** It handles authentication, health checks and
+  tracing. The Agents SDK removes the bot's @mention from channel messages and
+  shows a typing indicator.
+- **State.** The Activity host persists `TurnState` in `FoundryStorage` when
+  hosted and in memory locally. The sample stores bounded chart history per
+  conversation or thread, and the chart widgets without their signed URLs. Model
+  calls use `store=False`: the application, not the model service, owns the
+  history. Saved state doesn't resume interrupted work.
+- **Reset.** `/clear`, or Teams' `/foundry_new_preview`, clears the history,
+  uploaded table and widgets of the current conversation or thread and cancels
+  its pending work.
+
+Versions used: `azure-ai-agentserver-activity` 1.0.0, Microsoft 365 Agents SDK
+(`microsoft-agents-*`) 1.11.0 and Microsoft Agent Framework 1.28 with
+`agent-framework-foundry` 2.1. Microsoft also offers the
+[Teams SDK](https://learn.microsoft.com/microsoftteams/platform/teams-sdk/welcome)
+for Teams-only agents; the Foundry Activity adapter integrates the Microsoft 365
+Agents SDK, which targets Teams, Copilot and other channels.
+
+### Live progress and long-running chart delivery
+
+Streaming Responses preserve the model's native tool-call and tool-result
+events without adding assistant status messages. Their completed output combines
+the chart summary and links or interactive payload with concise first-level
+analysis grounded in the returned chart rows.
+
+The Activity adapter reports the real `get_data_schema` and `create_chart`
+stages. It uses SDK streaming where
+supported and ordinary progress messages otherwise. Summary and chart
+attachments share one final outgoing Activity.
+
+By default, work that exceeds **35 seconds** hands off to background delivery
+through a fresh authenticated connector. Keepalives run every **15 seconds**;
+the overall work deadline is **100 seconds**. Buffered `expectReplies` clients
+keep an inline result instead. See the [environment example](src/charts_agent/.env.example)
+for the timing settings.
+
+In Microsoft 365 Copilot, the SDK keeps the stream alive with a working notice
+every 35 seconds and ends it after 105 seconds. Microsoft recommends sending
+the first response within 15 seconds: the agent sends its first progress update
+immediately. Copilot's
+[known issues](https://learn.microsoft.com/microsoft-365/copilot/extensibility/known-issues#custom-engine-agents)
+list proactive notifications as unsupported, so verify the background handoff
+in your Copilot tenant rather than assuming Teams behavior. The
+[deployment runbook](docs/deployment.md#7-separate-acceptance-checks-and-operational-limits)
+records what was observed.
+
+## Handle attachments
+
+The agent never sends a raw file to the model. It parses one CSV or XLSX table
+into bounded memory and gives the model three deterministic tools:
+`get_file_schema`, `analyze_file` and `create_file_chart`. Column names and
+cells are treated as data, never as instructions, and the answer about an
+uploaded file contains only computed results, not model prose.
+
+Where the file comes from depends on the client:
+
+| Client | How the file arrives | Supported |
+|---|---|---|
+| Teams, personal chat | An `application/vnd.microsoft.teams.file.download.info` attachment whose `content.downloadUrl` points to the user's OneDrive. Requires `supportsFiles: true` in the [manifest](m365sideloadmanifest/manifest.json). | Yes |
+| Teams, group chat or channel | A traditional bot only receives an HTML copy of the message, not the file. Reading it needs Microsoft Graph or an agentic user. | No |
+| Microsoft 365 Copilot | Custom engine agent chats don't support file attachments ([known issue](https://learn.microsoft.com/microsoft-365/copilot/extensibility/known-issues#custom-engine-agents)). | No |
+| Responses API, custom web chat, MCP gateway | A Responses `input_file` with base64 `file_data`, or an allowed HTTPS `file_url`. | Yes |
+
+How [file_inputs.py](src/charts_agent/file_inputs.py) reads an Activity attachment:
+
+1. **Select the file.** Teams adds a `text/html` copy of the message next to the
+   file; it and card attachments are ignored. Exactly one `.csv` or `.xlsx` file
+   is accepted per message.
+2. **Download it safely.** Only HTTPS SharePoint, OneDrive and Azure Blob hosts,
+   no redirects, at most 1,000,000 bytes, a 15-second timeout. Inline `data:`
+   URIs are also accepted.
+3. **Parse a bounded table** in [tabular.py](src/charts_agent/tabular.py):
+   no formulas, macros, encrypted workbooks or legacy `.xls`.
+4. **Keep it for follow-ups.** One parsed table per sender and conversation or
+   thread, in process memory. A new upload replaces it, `/clear` removes it, and
+   file-derived history is never written to shared conversation state. A
+   restart requires reattaching the file.
+5. **Log only the shape.** `Activity message shape` records content types, file
+   extensions and URL hosts, never file names, text, URL queries or tokens. The
+   agent also silences `httpx` request logging, which would otherwise write the
+   pre-authenticated download URL to Application Insights.
+
+### Teams file authentication before March 2027
+
+Teams is changing how bots download files
+([Send and receive files](https://learn.microsoft.com/microsoftteams/platform/bots/how-to/bots-filesv4#authenticate-bot-file-requests)).
+Today the `downloadUrl` carries a `tempauth` query parameter and works without
+a token. **From March 1, 2027**, the bot must send its own app-only token,
+acquired with a certificate, a federated credential or a managed identity, not
+a client secret.
+
+In a Foundry hosted agent, the runtime managed identity *is* the bot's app ID,
+so the agent can already comply. For a Teams file, `download_file` requests a
+token for `https://<download host>/.default` with `DefaultAzureCredential` and
+sends `Authorization: Bearer`. If no token can be acquired, or the host rejects
+it with 401/403 while the URL still has `tempauth`, it retries with the
+`tempauth` URL. Locally, the developer's credential is a different identity,
+so only the `tempauth` URL is used. The log line
+`Teams file download: auth=bearer|tempauth status=…` shows which path worked.
+
+Before March 1, 2027, also add the `File.ReadSelected.User` resource-specific
+consent permission under `authorization.permissions.resourceSpecific` in the
+app manifest, once it becomes available on January 15, 2027, and republish the
+app. The token path has unit tests but hasn't yet been verified against a
+production tenant that enforces it.
+
 ### Analyze a CSV or Excel file
 
-Start with [the sample CSV](samples/synthetic-sales-2026.csv): 36 fictional
+Start with [the sample CSV](samples/synthetic-sales-2026.csv) or the same data as
+[an Excel workbook](samples/synthetic-sales-2026.xlsx): 36 fictional
 monthly records for 2026 with `month`, `region`, `revenue`, `cost`, `profit`, and `orders`.
 This is a separate, smaller dataset than the built-in sales database.
 
@@ -196,23 +464,11 @@ that sends only `file_id` needs a compatible client rather than an invented
 filesystem mapping. Both streaming and non-streaming output use the existing
 static/interactive presentation contract.
 
-**Activity / Teams / Copilot:** attach a file where the host supports it.
-The adapter understands Teams `application/vnd.microsoft.teams.file.download.info`
-(`content.downloadUrl`), ordinary attachment `contentUrl`, and inline data URIs.
-It retains one parsed table per sender and conversation in bounded in-process
-memory for follow-ups. A new valid upload replaces the table; `/clear` removes
-it. File-derived history is not copied into shared conversation storage.
-Restarts/eviction require reattachment. Host-side upload and inline card
-rendering still require actual tenant acceptance tests.
-
-Teams' direct file APIs work in **personal chats**, not channels/group chats.
-`supportsFiles: true` does not grant Graph access or guarantee standalone
-Microsoft 365 Copilot attachment delivery. Only direct HTTPS download links on
-SharePoint, OneDrive, and Azure Blob domains are fetched; redirects and
-authenticated Graph/document references fail explicitly. No new Graph
-permissions or delegated OAuth flow are added. See
-[Teams file handling](https://learn.microsoft.com/microsoftteams/platform/bots/how-to/bots-filesv4).
-Use the web uploader if your host cannot supply a supported download link.
+**Teams:** in a personal chat with the agent, attach
+[the Excel copy](samples/synthetic-sales-2026.xlsx) or the CSV with the
+paperclip and ask the same questions. Follow-ups reuse the table until you
+attach another file or send `/clear`. In a group chat, a channel or Copilot,
+use the web uploader or the Responses API instead.
 
 **Supported data and limits**
 
@@ -245,66 +501,221 @@ storage policies; generated PNG/SVG files have the existing retention/SAS
 behavior. Do not treat this sample as durable storage, a governance solution,
 or authorization to upload confidential business data.
 
-## Architecture
+## Handle Teams threads
 
-The Python agent uses **Microsoft Agent Framework** and `FoundryChatClient`.
-A combined `ResponsesHostServer` / `ActivityAgentServerHost` serves the two
-hosted protocols. Both paths share data access, validation, rendering and
-artifact storage.
+Teams is rolling out
+[threads in agent chats](https://learn.microsoft.com/microsoftteams/platform/bots/how-to/conversations/agent-chat-threads)
+(preview): in channels and in one-on-one chats with an agent, each top-level
+message can start a thread, and Microsoft asks agents to always reply in the
+thread when it's available. Getting it wrong is visible immediately: the
+answer lands in the main chat, far from the question.
+
+The sample handles it in three places:
+
+1. **Detect the thread.** `TeamsThread.from_context` reads the container ID
+   (`channelData.chat.id`, or `channelData.channel.id` in a channel) and the
+   thread root (`channelData.replyChain.id`). Without both, the sample uses
+   normal conversation delivery. Don't build the thread from a
+   `conversation.id` containing `;messageid=`.
+2. **Reply in the thread.** The Agents SDK has no reply-chain operation, so
+   `ProactiveSender` resumes the turn with `continue_conversation_with_claims`
+   (authenticated turns only) and POSTs to
+   `v3/conversations/{container}/replyChains/{root}` with the SDK's
+   authenticated connector, keeping the regional `serviceUrl`. A stream opens on
+   that route and continues with the returned stream ID. Cards, widgets and
+   background results use the same route. If thread delivery fails, the sample
+   never falls back to the main chat.
+3. **Remember per thread.** History, uploaded tables, widgets and pending work
+   are keyed by container and thread root, so a new thread doesn't inherit the
+   main chat's history and `/clear` resets only the current thread.
+
+### Teams threads and Foundry sessions
+
+A [Foundry hosting session](https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/manage-hosted-sessions)
+is the sandbox where the agent runs, not the history it sees. Foundry
+selects that session before the sample handles the Teams message. Here's
+what we observed with the hosted Activity integration:
+
+| Where you chat | Teams `conversation.id` | Foundry hosting session |
+| --- | --- | --- |
+| Teams channel | Different for each thread | A separate session per thread |
+| 1:1 chat with the agent | The same across threads in the chat; `replyChain.id` distinguishes them | One shared session for the chat |
+
+This is consistent with Foundry routing on the incoming conversation ID
+rather than the thread root, but it isn't a documented routing guarantee.
+The sample treats `conversation.id` as opaque and doesn't choose the session.
+
+**Try it:** Ask different questions in two 1:1 threads, then ask “What were
+my last questions?” in each. The agent uses only that thread's history,
+even if Foundry shows a single session. Separate sessions would isolate
+compute and sandbox files, but aren't needed for separate conversation history.
+When hosted, chart history and widgets are persisted in `FoundryStorage`, but
+uploaded tables and background jobs stay **in-process**; for restart-safe or
+multi-replica operation, add durable jobs, conversation coordination and
+delivery deduplication.
+
+## Send Teams HTML Widgets
+
+[HTML Widgets](https://learn.microsoft.com/microsoftteams/platform/html-widgets/send-html-widgets)
+(Teams preview, built on the
+[MCP Apps standard](https://github.com/modelcontextprotocol/ext-apps/blob/main/specification/2026-01-26/apps.mdx))
+let a bot send a sandboxed HTML page inside a Teams message. This sample uses
+them to show the same interactive SVG chart as the web chat and the MCP App,
+with hover details, filters, SVG download, drill-down and back, without a Teams
+tab or a separate web server for the data.
 
 ```text
-Responses clients -----------------------------+
-                                               |
-Teams / M365 Copilot -- Activity / Azure Bot ---+--> Foundry hosted agent
-                                               |      |
-Custom web chat ---+                           |      +-- Caller context + tools
-                   +--> Web / MCP gateway -----+      |
-MCP Apps host -----+    (Responses upstream)           v
-                                                 ChartRequest
-                                                      |
-                                               HTTP data API
-                                            (mock seeded SQLite)
-                                                      |
-                                                 ChartRow[]
-                                                      |
-                                    +-----------------+-----------------+
-                                    |                                   |
-                             Vega-Lite spec                      Native card mapper
-                             + static PNG/SVG                    or image fallback
-                                    |                                   |
-                                    +-----------------+-----------------+
-                                                      |
-                              ChartBundle (request, rows, spec, URLs, card)
-                                                      |
-                                         Protocol-specific formatting
-                                          /                        \
-                            Responses: image links           Activity: card
-                            or interactive payload
-                                      |
-                             Web / MCP client renders SVG
-                             (interactive payload only)
+Agent                                      Teams                         Widget iframe
+  | message, textFormat=extendedmarkdown     |                                |
+  | ```html-widget {"type":"widget/mcp-ui"…} |  renders on                    |
+  |----------------------------------------->|  <hash>.widget-renderer.       |
+  |                                          |  usercontent.microsoft ------->|
+  |                                          |<---- ui/initialize ------------|
+  |                                          |<---- tools/call load_chart ----|
+  |<--- invoke htmlwidget/calltool ----------|                                |
+  |---- invokeResponse calltoolresult ------>|---- chart rows and spec ------>|
 ```
 
-1. **Understand the request.** The agent discovers the data schema and
-   produces a validated `ChartRequest`, rather than executable plotting code
-   or model-generated SQL.
-2. **Query the data.** The chart service calls an HTTP API for aggregate rows.
-   The sample API owns a deterministic SQLite dataset.
-3. **Build a shared result.** `ChartBundle` contains the request, rows, summary,
-   Vega-Lite specification, image URLs and Adaptive Card representation.
-4. **Adapt delivery.** Responses defaults to static links; Activity sends
-   cards; the gateway requests interactive output for web and MCP clients.
+1. **Send the envelope.** After the summary, each chart is a separate,
+   complete `extendedmarkdown` message, never a streamed fragment.
+   [teams_widget.py](src/charts_agent/teams_widget.py) builds the
+   `widget/mcp-ui` payload: a small HTML bootstrap
+   ([teams_widget.html](src/charts_agent/teams_widget.html)), a random widget
+   ID as `correlationId`, and a `securityPolicy` that allows only the static
+   asset origin in `resourceDomains`, with no `connectDomains`. Anyone who can
+   see the message can read its HTML, so it contains **no chart data, token or
+   signed URL**.
+2. **Load the renderer.** The bootstrap loads `widget.js` and `widget.css`,
+   built from [web/src](web/src/) and published on any public HTTPS static
+   host (`TEAMS_WIDGET_ASSET_BASE_URL`). The widget completes the
+   `ui/initialize` handshake, reports its height with
+   `ui/notifications/size-changed`, and follows host theme changes.
+3. **Answer tool calls.** `load_chart`, `drill_chart` and `back_chart` reach
+   the agent as `invoke` activities named `htmlwidget/calltool`.
+   `ActivityTurns.handle_widget` answers with an `invokeResponse` whose body is
+   an `htmlwidget/calltoolresult`. A drill-down runs a validated
+   `ChartRequest` through the deterministic chart pipeline, without a model
+   call, and updates the conversation history for follow-up questions.
+4. **Bind and persist.** A widget ID is bound to the tenant, bot and
+   conversation, not to `activity.from`, which widget invokes don't reliably
+   carry. Widget records (without images or signed URLs) are saved in
+   conversation state, so **Reload chart** still works after the hosted
+   session idles and resumes in a new container.
 
-The native card mapper consumes the same request and rows as Vega-Lite; it
-does not attempt to embed SVG or Vega inside an Adaptive Card.
+Configure it with `TEAMS_CHART_EXPERIENCE` (`html_widget` by default, or
+`adaptive_card`) and `TEAMS_WIDGET_ASSET_BASE_URL`. Copilot doesn't render
+these widgets and keeps Adaptive Cards. Widgets require an authenticated Teams
+conversation, so Agents Playground needs `TEAMS_CHART_EXPERIENCE=adaptive_card`.
+The [HTML Widget guide](docs/teams-html-widget.md) covers asset publishing,
+CORS, isolation, limits and acceptance tests, including Teams mobile.
 
-For local development, `httpx` uses an ASGI transport to call the mock API
-in-process. This preserves the HTTP boundary without requiring a third
-service. Set `MOCK_API_URL` to use a separately hosted API.
+## Adapt the response to the calling client
 
-The gateway has two upstream modes: **local**, forwarding to the development
-agent, and **foundry**, invoking a deployed hosted agent with an
-`agent_reference`. The same frontend works with either.
+The agent produces **one typed result** per chart, then a thin adaptation layer
+chooses how to present it. The model never writes image URLs, HTML or chart
+markup: tools return data, and middleware formats the final answer
+deterministically.
+
+```text
+tools -> ChartBundle (request, rows, summary, Vega-Lite spec, PNG/SVG URLs, Adaptive Card)
+      -> Caller.output decides the representation
+           static       Responses default: Markdown PNG + SVG links
+           interactive  web chat / MCP gateway: fenced `chart` payload for the SVG renderer
+           activity     Teams / Copilot: summary text + HTML Widget or Adaptive Card
+```
+
+1. **Caller context.** `Caller` in [agent.py](src/charts_agent/agent.py) is a
+   per-request `ContextVar`: the output mode, the charts produced during the
+   turn, an optional structured drill-down request and an uploaded table.
+   `CallerMiddleware` in [main.py](src/charts_agent/main.py) sets it for
+   Responses from `metadata.chart_output`; `ActivityTurns` sets
+   `output="activity"`.
+2. **Deterministic formatting.** `ChartOutputMiddleware` removes the model's
+   rendering prose from the stream and emits one final message built from the
+   bundles, followed by the model's short analysis.
+3. **Per-channel choice for Activity.** `teams_widget.enabled` makes the
+   Teams-versus-Copilot decision:
+
+   ```python
+   def enabled(context: TurnContext) -> bool:
+       if not context.activity.channel_id or context.activity.channel_id.channel != "msteams":
+           return False
+       # Copilot doesn't render HTML Widgets; it keeps the Adaptive Card experience.
+       if sub_channel(context) == "copilot":
+           return False
+       mode = (os.getenv("TEAMS_CHART_EXPERIENCE") or "html_widget").strip().lower()
+       ...
+       return mode == "html_widget"
+   ```
+
+   Microsoft 365 Copilot shares Teams' `msteams` channel. It's identified by the
+   sub-channel (`channelId` `msteams:COPILOT`, which the Agents SDK also uses to
+   enable Copilot streaming behavior) or by `channelData.productContext`.
+   Microsoft doesn't document a guaranteed field, so treat this as a tested
+   heuristic and check the `Activity delivery: channel=` log line in a new
+   tenant.
+
+What each client receives:
+
+| Behavior | Teams | Microsoft 365 Copilot | Other Activity channels (Web Chat, Playground) |
+|---|---|---|---|
+| Chart | HTML Widget (default) or Adaptive Card | Adaptive Card: native chart or PNG | Adaptive Card |
+| Drill-down | Widget `drill_chart`, or card **Explore** buttons | Card **Explore** buttons (`Action.Submit`) | Card **Explore** buttons |
+| Progress | Streaming, except for agentic requests | Streaming, with SDK keep-alive | Streaming in Web Chat |
+| Threads | Replies in the thread | Not applicable | Not applicable |
+| File upload | Personal chat only | Not supported by Copilot | Not supported |
+| Welcome message | Personal chat | No (Copilot shows conversation starters) | Yes |
+| Images | Signed Blob URL | Signed Blob URL, possibly loaded through a Microsoft image proxy; check `validDomains` if images don't render | Signed Blob URL |
+
+Caller metadata chooses **presentation, not permissions**. Never use an
+output-format flag or a channel ID as an authorization decision.
+
+### Adaptive Card support is host-specific
+
+| Request kind | Native control |
+|---|---|
+| `bar` | `Chart.VerticalBar` |
+| `horizontal_bar` | `Chart.HorizontalBar` |
+| `grouped_bar` | `Chart.VerticalBar.Grouped` |
+| `stacked_bar` | `Chart.HorizontalBar.Stacked` |
+| `line` | `Chart.Line` |
+| `pie` | `Chart.Pie` |
+| `donut` | `Chart.Donut` |
+| `gauge` | `Chart.Gauge` |
+
+Area, scatter and heatmap requests use images in Activity. Semantic checks
+and payload budgets can also select image fallback to avoid dropping data.
+Native chart elements include a PNG `fallback` for renderers that do not
+recognize the control.
+
+`Chart.*` controls are host extensions: **Adaptive Card schema version 1.5
+alone does not establish chart support**. Check the intended client, including
+its fallback and card-action behavior.
+
+## Debug in Teams and Copilot
+
+Test one hop at a time, from the inside out. The
+[debugging guide](docs/debugging-teams-copilot.md) details each step, the KQL
+queries and what each diagnostic log line means.
+
+1. **Locally, with [Microsoft 365 Agents Playground](#5-try-the-activity-experience-in-m365-agents-playground).**
+   Breakpoints in your Activity handlers, cards, card actions, `/clear`, progress
+   and error messages. It's anonymous, so no proactive delivery, HTML Widgets or
+   real files.
+2. **Deployed, with Azure Bot Test in Web Chat.** In the Azure portal, open the
+   Azure Bot created by `azd deploy`, then **Settings > Test in Web Chat**. A
+   chart card there proves the bot registration, Foundry's routing to the active
+   version, container startup, the identity used for replies, the model and the
+   Blob roles. If Web Chat works and Teams doesn't, look at the Teams app
+   package and installation, not at Foundry.
+3. **Real Teams or Copilot traffic, with Foundry traces and logs.** In the
+   [Foundry portal](https://ai.azure.com), **Agents > Traces** shows the Agents
+   SDK and Agent Framework spans of each turn. `azd ai agent monitor --follow`
+   streams container logs, and `--type system` shows container events.
+   In Application Insights, `customDimensions.Protocol == "activity"`
+   selects Teams and Copilot turns. The `Activity delivery: channel=…` line
+   tells Teams (`msteams`) from Copilot (`msteams:COPILOT`) and shows whether
+   the turn streamed, could be handed off, or was in a thread.
 
 ## Configure and run locally
 
@@ -419,8 +830,9 @@ With Playground installed and the agent running, open another terminal:
 ```
 
 The launcher connects Playground to `http://localhost:8088/activity/messages`
-and configures its local connector callback. Ask for a revenue-by-region bar
-chart, then select **Explore Europe** to issue a country-level query.
+and configures its local connector callback. The agent greets you, then ask
+for a revenue-by-region bar chart and select **Explore Europe** to issue a
+country-level query.
 
 ![M365 Agents Playground showing a revenue-by-region Adaptive Card with Explore buttons](docs/screenshots/playground-native-chart.png)
 
@@ -434,7 +846,8 @@ chart, then select **Explore Europe** to issue a country-level query.
 Use **`/clear`** to reset Activity conversation history and cancel pending work
 for that conversation. The Activity host serves `POST /activity/messages`
 only; the legacy `/api/messages` route was removed in
-`azure-ai-agentserver-activity` 1.0.
+`azure-ai-agentserver-activity` 1.0. For what Playground can and can't
+validate, see the [debugging guide](docs/debugging-teams-copilot.md).
 
 ### 6. Connect an MCP Apps client
 
@@ -517,7 +930,10 @@ This path connects Microsoft 365 clients to the deployed agent's **Activity
 Protocol** through an Azure Bot registration. It does not require the MCP gateway.
 
 1. Follow the **Teams setup instructions generated by your deployment** for
-   the bot and channel configuration.
+   the bot and channel configuration. Before packaging anything, open the
+   Azure Bot in the portal and send a chart request from **Test in Web Chat**:
+   it validates the bot, Foundry routing and identity without Teams. See the
+   [debugging guide](docs/debugging-teams-copilot.md#2-deployed-agent-with-azure-bot-test-in-web-chat).
 2. Customize the [Activity app manifest](m365sideloadmanifest/manifest.json)
    for your app/bot IDs, publisher details, policy URLs and required image
    domains. Use your artifact host and any image-proxy hosts required by the
@@ -537,7 +953,7 @@ Protocol** through an Azure Bot registration. It does not require the MCP gatewa
 not deploy another agent. The app description, icons and conversation starters
 come from the manifest.*
 
-After installing in Teams, try [threads in a channel or a 1:1 chat](#teams-threads-and-foundry-sessions).
+After installing in Teams, try [threads in a channel or a 1:1 chat](#handle-teams-threads).
 
 ### 3. Host the custom web chat or MCP gateway
 
@@ -590,11 +1006,14 @@ your target tenant; installing the Activity app does not install this widget.
 | [tabular.py](src/charts_agent/tabular.py), [file_inputs.py](src/charts_agent/file_inputs.py) | Bounded CSV/XLSX parsing, deterministic aggregation, and Responses/Activity attachment adapters. |
 | [rendering.py](src/charts_agent/rendering.py) | Vega-Lite specifications, PNG/SVG rendering, Adaptive Card mapping and fallbacks. |
 | [artifact_storage.py](src/charts_agent/artifact_storage.py) | Local files or private Blob artifacts with signed URLs. |
-| [main.py](src/charts_agent/main.py), [activity_bridge.py](src/charts_agent/activity_bridge.py), [activity_delivery.py](src/charts_agent/activity_delivery.py) | Hosting, Activity conversation state, progress and final delivery. |
+| [main.py](src/charts_agent/main.py), [activity_bridge.py](src/charts_agent/activity_bridge.py), [activity_delivery.py](src/charts_agent/activity_delivery.py) | Hosting, Activity handlers and conversation state, threads, streaming, progress and proactive delivery. |
+| [teams_widget.py](src/charts_agent/teams_widget.py), [teams_widget.html](src/charts_agent/teams_widget.html) | Teams HTML Widget envelope, channel/sub-channel detection and widget tool results. |
 | [gateway/](gateway/) | Web/MCP tools, upstream transport and gateway authentication. |
 | [m365declarativeagent/](m365declarativeagent/) | Standalone Toolkit declarative agent, DA icons, and development-tunnel setup for Copilot MCP Apps. |
 | [web/src/](web/src/) | Shared interactive chart component, web chat and MCP App entry points. |
 | [tests/](tests/), [web/test/](web/test/) | Backend, protocol and frontend tests. |
+| [docs/](docs/) | [Deployment runbook](docs/deployment.md), [Teams and Copilot debugging](docs/debugging-teams-copilot.md), [HTML Widget guide](docs/teams-html-widget.md) and [Copilot MCP App guide](docs/m365-copilot-mcp-app.md). |
+| [m365sideloadmanifest/](m365sideloadmanifest/) | Teams/Copilot app package for the Activity (custom engine) agent. |
 
 ### Replace the mock data or add new content
 
@@ -675,92 +1094,6 @@ bypass the model do not produce a reasoning summary.
 - The generic `sans-serif` font works across browser and minimal hosted
   environments; avoid relying on desktop fonts being installed on the server.
 
-### Adaptive Card support is host-specific
-
-| Request kind | Native control |
-|---|---|
-| `bar` | `Chart.VerticalBar` |
-| `horizontal_bar` | `Chart.HorizontalBar` |
-| `grouped_bar` | `Chart.VerticalBar.Grouped` |
-| `stacked_bar` | `Chart.HorizontalBar.Stacked` |
-| `line` | `Chart.Line` |
-| `pie` | `Chart.Pie` |
-| `donut` | `Chart.Donut` |
-| `gauge` | `Chart.Gauge` |
-
-Area, scatter and heatmap requests use images in Activity. Semantic checks
-and payload budgets can also select image fallback to avoid dropping data.
-Native chart elements include a PNG `fallback` for renderers that do not
-recognize the control.
-
-`Chart.*` controls are host extensions: **Adaptive Card schema version 1.5
-alone does not establish chart support**. Check the intended client, including
-its fallback and card-action behavior.
-
-### Live progress and long-running chart delivery
-
-Streaming Responses preserve the model's native tool-call and tool-result
-events without adding assistant status messages. Their completed output combines
-the chart summary and links or interactive payload with concise first-level
-analysis grounded in the returned chart rows.
-
-The Activity adapter reports the real `get_data_schema` and `create_chart`
-stages. It uses SDK streaming where
-supported and ordinary progress messages otherwise. Summary and chart
-attachments share one final outgoing Activity.
-
-By default, work that exceeds **35 seconds** hands off to background delivery
-through a fresh authenticated connector. Keepalives run every **15 seconds**;
-the overall work deadline is **100 seconds**. Buffered `expectReplies` clients
-keep an inline result instead. See the [environment example](src/charts_agent/.env.example)
-for the timing settings.
-
-### Teams threads and Foundry sessions
-
-A thread is a discussion under one top-level message. Following the
-[Teams threading guidance](https://learn.microsoft.com/en-us/microsoftteams/platform/bots/how-to/conversations/agent-chat-threads),
-the sample replies to a top-level message in a thread under it and keeps
-follow-up replies in their existing thread. This is a Teams preview feature
-handled by the sample's Activity Protocol integration.
-
-- **Where the reply appears:** In [activity_delivery.py](src/charts_agent/activity_delivery.py),
-  `TeamsThread` reads `channelData.chat.id` (or `channelData.channel.id`) and
-  `channelData.replyChain.id`, the ID of the thread's first message.
-  `ProactiveSender` resumes the turn with the SDK's
-  `continue_conversation_with_claims` (authenticated turns only) and uses the
-  authenticated `/replyChains` route for messages
-  such as cards, widgets and background results. A stream opens on that
-  route, then continues with the returned stream ID. If either ID is
-  missing, the sample uses normal conversation delivery.
-- **What the agent remembers:** In [activity_bridge.py](src/charts_agent/activity_bridge.py),
-  `ActivityTurns` uses that same pair of IDs to keep history, uploaded tables,
-  widgets and pending work separate within the existing tenant, bot and user
-  scope. Turns run one at a time within that scope. A new thread doesn't
-  inherit the main chat's history, and `/clear` resets only the current
-  thread's state and cancels its pending work.
-
-A [Foundry hosting session](https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/manage-hosted-sessions)
-is the sandbox where the agent runs, not the history it sees. Foundry
-selects that session before the sample handles the Teams message. Here's
-what we observed with the hosted Activity integration:
-
-| Where you chat | Teams `conversation.id` | Foundry hosting session |
-| --- | --- | --- |
-| Teams channel | Different for each thread | A separate session per thread |
-| 1:1 chat with the agent | The same across threads in the chat; `replyChain.id` distinguishes them | One shared session for the chat |
-
-This is consistent with Foundry routing on the incoming conversation ID
-rather than the thread root, but it isn't a documented routing guarantee.
-The sample treats `conversation.id` as opaque and doesn't choose the session.
-
-**Try it:** Ask different questions in two 1:1 threads, then ask “What were
-my last questions?” in each. The agent uses only that thread's history,
-even if Foundry shows a single session. Separate sessions would isolate
-compute and sandbox files, but aren't needed for separate conversation history.
-The sample's Activity state and background jobs are **in-process**; for
-restart-safe or multi-replica operation, add durable state and jobs,
-conversation coordination and delivery deduplication.
-
 ### Storage, identity, and production hardening
 
 - Production artifacts use private Blob Storage with **read-only, HTTPS-only
@@ -820,11 +1153,26 @@ model charges.
 
 ## References
 
+**Foundry**
+
 - [Microsoft Foundry hosted agents](https://learn.microsoft.com/azure/foundry/agents/concepts/hosted-agents)
+- [Native Activity protocol for hosted agents](https://learn.microsoft.com/azure/foundry/agents/concepts/native-activity-adapter) and [hosted agent runtime contract](https://learn.microsoft.com/azure/foundry/agents/concepts/hosted-agent-contract#activity-protocol)
+- [Python Activity samples](https://github.com/microsoft-foundry/foundry-samples/tree/main/samples/python/hosted-agents/bring-your-own/activity)
+- [Troubleshoot agents in Copilot and Teams](https://learn.microsoft.com/azure/foundry/agents/how-to/troubleshoot-publish-copilot), [trace a hosted agent](https://learn.microsoft.com/azure/foundry/observability/quickstarts/quickstart-tracing-hosted-agent) and [monitor hosted agent logs](https://learn.microsoft.com/azure/foundry/agents/how-to/monitor-hosted-agent-logs)
 - [Microsoft Foundry Agent Framework Responses/local-tools sample](https://github.com/microsoft-foundry/foundry-samples/tree/main/samples/python/hosted-agents/agent-framework/responses/02-tools), the starting point for this project's hosted-agent scaffold.
+
+**Teams and Microsoft 365 Copilot**
+
+- [Microsoft 365 Agents SDK](https://learn.microsoft.com/microsoft-365/agents-sdk/) and [Activity Protocol](https://learn.microsoft.com/microsoft-365/agents-sdk/activity-protocol)
 - [Microsoft 365 Agents Playground](https://learn.microsoft.com/microsoft-365/agents-sdk/test-with-toolkit-project)
+- [Threads in agent chats](https://learn.microsoft.com/microsoftteams/platform/bots/how-to/conversations/agent-chat-threads), [send and receive files](https://learn.microsoft.com/microsoftteams/platform/bots/how-to/bots-filesv4) and [streaming](https://learn.microsoft.com/microsoftteams/platform/bots/streaming-ux)
+- [Send HTML Widgets](https://learn.microsoft.com/microsoftteams/platform/html-widgets/send-html-widgets)
+- [Custom engine agents known issues](https://learn.microsoft.com/microsoft-365/copilot/extensibility/known-issues#custom-engine-agents)
 - [Charts in Adaptive Cards](https://learn.microsoft.com/microsoftteams/platform/task-modules-and-cards/cards/charts-in-adaptive-cards) and [chart control reference](https://adaptivecards.microsoft.com/?topic=Chart.Donut)
 - [MCP Apps specification](https://github.com/modelcontextprotocol/ext-apps/blob/main/specification/2026-01-26/apps.mdx)
 - [MCP Apps in Microsoft 365 Copilot](https://learn.microsoft.com/microsoft-365/copilot/extensibility/plugin-mcp-apps)
+
+**Other**
+
 - [Vega-Lite](https://vega.github.io/vega-lite/) and [vl-convert](https://github.com/vega/vl-convert)
 - [Blender hosted-agent sample](https://github.com/davrous/blenderagent), architectural inspiration for protocol-aware delivery and the development launchers.

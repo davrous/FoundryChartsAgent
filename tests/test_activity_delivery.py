@@ -630,7 +630,28 @@ async def test_missing_thread_metadata_keeps_existing_delivery(data):
     proactive.assert_not_awaited()
 
 
-async def test_thread_histories_and_clear_are_isolated(monkeypatch):
+@pytest.mark.parametrize("channel,conversation_type,added,welcomed", [
+    ("msteams", "personal", "bot", True),
+    ("webchat", None, "bot", True),
+    ("msteams", "personal", "user", False),
+    ("msteams", "channel", "bot", False),
+    ("msteams:COPILOT", "personal", "bot", False),
+])
+async def test_welcome_only_when_the_agent_joins_a_personal_chat(channel, conversation_type, added, welcomed):
+    from microsoft_agents.activity import ChannelAccount
+
+    from activity_bridge import WELCOME_TEXT
+
+    context, state, sent, *_ = await turn(channel=channel)
+    context.activity.type = "conversationUpdate"
+    context.activity.conversation.conversation_type = conversation_type
+    context.activity.members_added = [ChannelAccount(id=added)]
+    await runner(AsyncMock()).welcome(context, state)
+    assert [activity.text for activity in sent] == ([WELCOME_TEXT] if welcomed else [])
+
+
+@pytest.mark.parametrize("reset", ["/clear", "/foundry_new_preview"])
+async def test_thread_histories_and_clear_are_isolated(monkeypatch, reset):
     monkeypatch.setenv("TEAMS_CHART_EXPERIENCE", "adaptive_card")
     seen = []
 
@@ -644,7 +665,7 @@ async def test_thread_histories_and_clear_are_isolated(monkeypatch):
         legacy_context, legacy_state, *_ = await turn(storage=storage, channel="msteams")
         legacy_state.conversation.set_value("chart_history", [{"role": "user", "text": "Legacy main chat"}])
         await legacy_state.save(legacy_context, force=True)
-        for root, text in [("A", "First A"), ("B", "First B"), ("A", "Follow A"), ("A", "/clear"),
+        for root, text in [("A", "First A"), ("B", "First B"), ("A", "Follow A"), ("A", reset),
                            ("B", "Follow B"), ("A", "Fresh A")]:
             context, state, _, _, client = await turn(
                 channel="msteams", role=RoleTypes.agentic_identity,
@@ -653,7 +674,7 @@ async def test_thread_histories_and_clear_are_isolated(monkeypatch):
             if text == "Follow A":
                 context.activity.conversation.id = "another-opaque-conversation"
             await turns.handle(context, state)
-            if text == "/clear":
+            if text == reset:
                 assert "this thread's" in client.client.post.call_args.kwargs["json"]["text"]
         assert [messages for _, messages in seen] == [
             ["First A"], ["First B"], ["First A", "Summary\n", "Follow A"],
